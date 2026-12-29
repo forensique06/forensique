@@ -3,7 +3,8 @@
 import { useEffect, useMemo, useRef, useState, useCallback } from 'react'
 import { useParams, useRouter } from 'next/navigation'
 import { getSupabaseBrowser } from '@/lib/supabase/browser'
-import { loadTestContent, loadAttemptResponses } from '@/lib/tests/load-test.mjs'
+import { loadTestManifest, loadAttemptResponses, validateManifestResponses, remainingSeconds, ATTEMPT_PAGE_SIZE } from '@/lib/tests/load-test.mjs'
+import { useQuestionPage } from '@/lib/tests/use-question-page'
 import { createResponseSaver } from '@/lib/tests/response-saver.mjs'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent } from '@/components/ui/card'
@@ -40,7 +41,12 @@ export default function AttemptPage() {
   const [questions, setQuestions] = useState([])
   const [responses, setResponses] = useState({})
   const [current, setCurrent] = useState(0)
-  const [remaining, setRemaining] = useState(0)
+  const [remaining, setRemaining] = useState(null)
+  const [retryLoad, setRetryLoad] = useState(0)
+  const [submitError, setSubmitError] = useState(null)
+  const pageContent = useQuestionPage(supabase, questions, Math.floor(current / ATTEMPT_PAGE_SIZE), ATTEMPT_PAGE_SIZE, false, true)
+  const q = pageContent.rows.find(row => row.id === questions[current]?.id)
+  const ready = !loading && !error && !!attempt && !!q && !pageContent.error
   const [submitting, setSubmitting] = useState(false)
   const [showConfirm, setShowConfirm] = useState(false)
   const [saveError, setSaveError] = useState(null)
@@ -60,6 +66,8 @@ export default function AttemptPage() {
   }, [supabase, attemptId])
 
   useEffect(() => {
+    let alive = true
+    setLoading(true); setError(null); setAttempt(null); setQuestions([]); setResponses({}); setCurrent(0); setRemaining(null); setSubmitError(null)
     ;(async () => {
       try {
         const { data: { user } } = await supabase.auth.getUser()
@@ -71,16 +79,14 @@ export default function AttemptPage() {
         if (attemptRow.user_id !== user.id) throw new Error('Attempt does not belong to you.')
         if (attemptRow.status !== 'in_progress') { router.replace(`/results/${attemptRow.id}`); return }
 
-        setAttempt(attemptRow); setTest(attemptRow.tests)
-
         const [enriched, existingResp] = await Promise.all([
-          loadTestContent(supabase, attemptRow.test_id, attemptRow.tests.total_questions),
+          loadTestManifest(supabase, attemptRow.test_id, attemptRow.tests.total_questions),
           loadAttemptResponses(supabase, attemptId),
         ])
-        const responseIds = new Set(existingResp.map(r => r.question_id))
-        if (existingResp.length !== enriched.length || enriched.some(q => !responseIds.has(q.id))) {
-          throw new Error('The attempt is incomplete. Return to the dashboard and resume the test.')
-        }
+        validateManifestResponses(enriched, existingResp)
+        remainingSeconds(attemptRow.started_at, attemptRow.tests.duration_minutes)
+        if (!alive) return
+        setAttempt(attemptRow); setTest(attemptRow.tests)
         setQuestions(enriched)
 
         const respMap = {}
@@ -88,20 +94,14 @@ export default function AttemptPage() {
         enriched.forEach((q) => { if (!respMap[q.id]) respMap[q.id] = { selected_option_id: null, status: NOT_VISITED } })
         setResponses(respMap)
 
-        const startedMs = new Date(attemptRow.started_at).getTime()
-        const total = attemptRow.tests.duration_minutes * 60
-        const elapsed = Math.floor((Date.now() - startedMs) / 1000)
-        setRemaining(Math.max(0, total - elapsed))
-
         setLoading(false)
-      } catch (e) { setError(e.message || String(e)); setLoading(false) }
+      } catch (e) { if (alive) { setError(e.message || String(e)); setLoading(false) } }
     })()
-  }, [attemptId, router, supabase])
+    return () => { alive = false }
+  }, [attemptId, router, supabase, retryLoad])
 
   useEffect(() => {
-    if (loading || !questions.length) return
-    const q = questions[current]
-    if (!q) return
+    if (!ready || remaining === null || remaining === 0 || submitting) return
     setResponses((prev) => {
       const r = prev[q.id]
       if (r && r.status === NOT_VISITED) {
@@ -112,19 +112,23 @@ export default function AttemptPage() {
       return prev
     })
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [current, loading, questions])
+  }, [q?.id, ready, remaining === null, remaining === 0, submitting])
+
+  // A real wall-clock deadline, never an uninitialized zero or a decrementing
+  // counter. Keep the deadline during navigation/network delay, but only submit
+  // when question content has loaded successfully.
+  useEffect(() => {
+    if (loading || error || !attempt || !test) return
+    const tick = () => setRemaining(remainingSeconds(attempt.started_at, test.duration_minutes))
+    tick()
+    const iv = setInterval(tick, 1000)
+    return () => clearInterval(iv)
+  }, [loading, error, attempt, test])
 
   useEffect(() => {
-    if (loading || !attempt) return
-    const iv = setInterval(() => {
-      setRemaining((r) => {
-        if (r <= 1) { clearInterval(iv); autoSubmit(); return 0 }
-        return r - 1
-      })
-    }, 1000)
-    return () => clearInterval(iv)
+    if (ready && remaining === 0 && !submitting && !submitError) submit(true)
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [loading, attempt])
+  }, [ready, remaining, submitting, submitError])
 
   // Only pending/failed writes are flushed; completed answers are not re-sent.
   const scheduleSave = useCallback((questionId, resp) => {
@@ -132,7 +136,7 @@ export default function AttemptPage() {
   }, [])
 
   function chooseOption(optionId) {
-    const q = questions[current]
+    if (!ready || remaining === null || remaining === 0 || submittingRef.current) return
     setResponses((prev) => {
       const r = prev[q.id] || { selected_option_id: null, status: NOT_VISITED }
       const wasMarked = r.status === MARKED_FOR_REVIEW || r.status === ANSWERED_AND_MARKED
@@ -143,7 +147,7 @@ export default function AttemptPage() {
   }
 
   function clearResponse() {
-    const q = questions[current]
+    if (!ready || remaining === null || remaining === 0 || submittingRef.current) return
     setResponses((prev) => {
       const r = prev[q.id]
       const wasMarked = r?.status === MARKED_FOR_REVIEW || r?.status === ANSWERED_AND_MARKED
@@ -156,7 +160,7 @@ export default function AttemptPage() {
   function saveAndNext() { goTo(Math.min(current + 1, questions.length - 1)) }
 
   function markForReviewAndNext() {
-    const q = questions[current]
+    if (!ready || remaining === null || remaining === 0 || submittingRef.current) return
     setResponses((prev) => {
       const r = prev[q.id] || { selected_option_id: null, status: NOT_ANSWERED }
       const nextStatus = r.selected_option_id ? ANSWERED_AND_MARKED : MARKED_FOR_REVIEW
@@ -166,12 +170,13 @@ export default function AttemptPage() {
     goTo(Math.min(current + 1, questions.length - 1))
   }
 
-  function goTo(i) { setCurrent(i) }
+  function goTo(i) { if (!submittingRef.current) setCurrent(i) }
 
   async function submit(auto = false) {
-    if (submittingRef.current) return
+    if (!ready || remaining === null || submittingRef.current) return
+    if (auto && remainingSeconds(attempt.started_at, test.duration_minutes) !== 0) return
     submittingRef.current = true
-    setSubmitting(true)
+    setSubmitting(true); setSubmitError(null)
     try {
       await saverRef.current?.flush()
 
@@ -182,10 +187,8 @@ export default function AttemptPage() {
       if (error) throw error
       if (!data?.ok) throw new Error(data?.error || 'finalize_attempt failed')
       router.replace(`/results/${attemptId}`)
-    } catch (e) { alert('Submit failed: ' + (e.message || e)); submittingRef.current = false; setSubmitting(false) }
+    } catch (e) { setSubmitError(e.message || String(e)); submittingRef.current = false; setSubmitting(false) }
   }
-
-  async function autoSubmit() { await submit(true) }
 
   const counts = useMemo(() => {
     const c = { answered: 0, not_answered: 0, marked_for_review: 0, answered_and_marked: 0, not_visited: 0 }
@@ -194,14 +197,14 @@ export default function AttemptPage() {
   }, [responses])
 
   if (loading) return <div className="p-16 flex justify-center items-center gap-2 text-muted-foreground"><Loader2 className="h-4 w-4 animate-spin"/>Loading test…</div>
-  if (error) return <div className="p-16 max-w-md mx-auto"><Alert variant="destructive"><AlertDescription>{error}</AlertDescription></Alert></div>
+  if (error) return <div className="p-16 max-w-md mx-auto space-y-4"><Alert variant="destructive"><AlertDescription>{error}. Your test has not been submitted by this page.</AlertDescription></Alert><Button onClick={() => setRetryLoad(n => n + 1)}>Retry loading test</Button><Button variant="outline" onClick={() => router.push("/dashboard")}>Back to dashboard</Button></div>
 
-  const q = questions[current]
-  const r = responses[q.id] || { selected_option_id: null, status: NOT_VISITED }
+  const r = responses[q?.id] || { selected_option_id: null, status: NOT_VISITED }
   const mins = Math.floor(remaining / 60)
   const secs = remaining % 60
-  const timeStr = `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`
-  const timeCritical = remaining < 300
+  const timeStr = remaining === null ? '—' : `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`
+  const timeCritical = remaining !== null && remaining < 300
+  const interactionDisabled = remaining === null || remaining === 0 || submitting
 
   const paletteContent = (
     <Card><CardContent className="pt-4">
@@ -261,6 +264,13 @@ export default function AttemptPage() {
 
       <div className="container mx-auto px-3 py-4 grid lg:grid-cols-[1fr_320px] gap-4">
         <div className="space-y-4 min-w-0">
+          {submitError && <Alert variant="destructive"><AlertDescription>Submission failed: {submitError}. Your saved answers are retained. <Button variant="outline" size="sm" disabled={!ready || submitting} onClick={() => submit(remaining === 0)}>Retry submission</Button></AlertDescription></Alert>}
+          {!q ? (
+            <Card><CardContent className="pt-6 space-y-4">
+              {pageContent.error ? <><Alert variant="destructive"><AlertDescription>{pageContent.error}. Your saved answers are retained.</AlertDescription></Alert><Button onClick={pageContent.retry}>Retry question</Button></> : <div className="flex items-center gap-2 text-muted-foreground"><Loader2 className="h-4 w-4 animate-spin"/>Loading question {current + 1}…</div>}
+              <div className="flex gap-2"><Button variant="outline" disabled={current === 0} onClick={() => goTo(current - 1)}>Previous</Button><Button variant="outline" disabled={current === questions.length - 1} onClick={() => goTo(current + 1)}>Next</Button></div>
+            </CardContent></Card>
+          ) : <>
           {q.passage && (
             <Card><CardContent className="pt-4 bg-slate-50 dark:bg-slate-900/40">
               <div className="text-xs uppercase text-muted-foreground mb-1">{q.passage.passage_label || 'Passage'}</div>
@@ -296,7 +306,7 @@ export default function AttemptPage() {
               {q.options.map((opt) => {
                 const selected = r.selected_option_id === opt.option_id
                 return (
-                  <button key={opt.id} onClick={() => chooseOption(opt.option_id)}
+                  <button key={opt.id} disabled={interactionDisabled} onClick={() => chooseOption(opt.option_id)}
                     className={`w-full text-left px-4 py-3 rounded-md border transition ${selected ? 'border-primary bg-primary/10 ring-2 ring-primary/40' : 'border-border hover:bg-muted'}`}>
                     <span className="font-semibold mr-2">{opt.option_id}.</span>{opt.option_text}
                   </button>
@@ -308,14 +318,15 @@ export default function AttemptPage() {
           <div className="flex flex-wrap gap-2 justify-between">
             <div className="flex flex-wrap gap-2">
               <Button variant="outline" size="sm" onClick={() => goTo(Math.max(0, current - 1))} disabled={current === 0}><ChevronLeft className="h-4 w-4"/>Previous</Button>
-              <Button variant="outline" size="sm" onClick={clearResponse}>Clear</Button>
-              <Button variant="outline" size="sm" onClick={markForReviewAndNext}>Mark &amp; next</Button>
+              <Button variant="outline" size="sm" disabled={interactionDisabled} onClick={clearResponse}>Clear</Button>
+              <Button variant="outline" size="sm" disabled={interactionDisabled} onClick={markForReviewAndNext}>Mark &amp; next</Button>
             </div>
             <div className="flex flex-wrap gap-2">
-              <Button size="sm" onClick={saveAndNext} className="gap-1">Save &amp; next<ChevronRight className="h-4 w-4"/></Button>
-              <Button size="sm" variant="destructive" onClick={() => setShowConfirm(true)}>Submit</Button>
+              <Button size="sm" disabled={interactionDisabled} onClick={saveAndNext} className="gap-1">Save &amp; next<ChevronRight className="h-4 w-4"/></Button>
+              <Button size="sm" variant="destructive" disabled={interactionDisabled} onClick={() => setShowConfirm(true)}>Submit</Button>
             </div>
           </div>
+          </>}
         </div>
 
         <div className="hidden lg:block space-y-3 sticky top-16 h-fit">
@@ -337,7 +348,7 @@ export default function AttemptPage() {
               </div>
               <div className="flex gap-2 justify-end">
                 <Button variant="outline" onClick={() => setShowConfirm(false)} disabled={submitting}>Keep testing</Button>
-                <Button variant="destructive" onClick={() => submit(false)} disabled={submitting}>
+                <Button variant="destructive" onClick={() => submit(remaining === 0)} disabled={submitting || !ready}>
                   {submitting && <Loader2 className="h-4 w-4 mr-2 animate-spin"/>}Submit
                 </Button>
               </div>

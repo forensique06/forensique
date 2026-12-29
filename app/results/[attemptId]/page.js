@@ -4,7 +4,8 @@ import { useEffect, useMemo, useState } from "react";
 import Link from "next/link";
 import { useParams, useRouter } from "next/navigation";
 import { getSupabaseBrowser } from "@/lib/supabase/browser";
-import { loadTestContent, loadAttemptResponses } from "@/lib/tests/load-test.mjs";
+import { loadTestManifest, loadAttemptResponses, validateManifestResponses, REVIEW_PAGE_SIZE } from "@/lib/tests/load-test.mjs";
+import { useQuestionPage } from "@/lib/tests/use-question-page";
 import { requireRows } from "@/lib/tests/pagination.mjs";
 import SiteHeader from "@/components/site-header";
 import { Button } from "@/components/ui/button";
@@ -28,13 +29,20 @@ export default function ResultsPage() {
   const [error, setError] = useState(null);
   const [attempt, setAttempt] = useState(null);
   const [test, setTest] = useState(null);
-  const [items, setItems] = useState([]); // enriched question + response + answer
+  const [items, setItems] = useState([]); // lightweight ordered question IDs + responses
+  const [listLoading, setListLoading] = useState(true);
+  const [listError, setListError] = useState(null);
+  const [retry, setRetry] = useState(0);
+  const [bookmarkError, setBookmarkError] = useState(null);
   const [filter, setFilter] = useState("all"); // 'all' | 'incorrect' | 'unattempted' | 'correct'
   const [bookmarks, setBookmarks] = useState({});
   const [page, setPage] = useState(0);
-  const pageSize = 50;
+  const pageSize = REVIEW_PAGE_SIZE;
 
   useEffect(() => {
+    let alive = true;
+    setLoading(true); setError(null); setAttempt(null); setTest(null);
+    setListLoading(true); setListError(null); setItems([]); setPage(0); setFilter("all"); setBookmarks({});
     (async () => {
       try {
         const {
@@ -57,49 +65,58 @@ export default function ResultsPage() {
           router.replace(`/attempt/${at.id}`);
           return;
         }
+        if (!alive) return;
         setAttempt(at);
         setTest(at.tests);
+        setLoading(false); // show the score regardless of review-query success
+
+        try {
 
         const [questions, responses, bms] = await Promise.all([
-          loadTestContent(supabase, at.test_id, at.tests.total_questions, true),
+          loadTestManifest(supabase, at.test_id, at.tests.total_questions),
           loadAttemptResponses(supabase, attemptId),
           requireRows(() => supabase.from("bookmarks").select("question_id").eq("user_id", user.id).order("question_id")),
         ]);
+        validateManifestResponses(questions, responses);
         const respByQ = new Map(responses.map(r => [r.question_id, r]));
-        if (responses.length !== questions.length || questions.some(q => !respByQ.has(q.id))) {
-          throw new Error("Some attempt responses are unavailable. Please try again.");
-        }
+        if (!alive) return;
         setBookmarks(Object.fromEntries(bms.map(b => [b.question_id, true])));
-        const enriched = questions.map(q => ({ ...q, response: respByQ.get(q.id) }));
-        setItems(enriched);
-        setLoading(false);
+        setItems(questions.map(q => ({ ...q, response: respByQ.get(q.id) })));
+        } catch (e) {
+          if (alive) setListError(e.message || String(e));
+        } finally {
+          if (alive) setListLoading(false);
+        }
       } catch (e) {
-        setError(e.message || String(e));
-        setLoading(false);
+        if (alive) { setError(e.message || String(e)); setLoading(false); }
       }
     })();
-  }, [attemptId, router, supabase]);
+    return () => { alive = false; };
+  }, [attemptId, router, supabase, retry]);
 
   async function toggleBookmark(questionId) {
     const {
       data: { user },
     } = await supabase.auth.getUser();
     if (!user) return;
+    setBookmarkError(null);
     if (bookmarks[questionId]) {
-      await supabase
+      const { error } = await supabase
         .from("bookmarks")
         .delete()
         .eq("user_id", user.id)
         .eq("question_id", questionId);
+      if (error) { setBookmarkError(error.message); return; }
       setBookmarks((prev) => {
         const n = { ...prev };
         delete n[questionId];
         return n;
       });
     } else {
-      await supabase
+      const { error } = await supabase
         .from("bookmarks")
         .insert({ user_id: user.id, question_id: questionId });
+      if (error) { setBookmarkError(error.message); return; }
       setBookmarks((prev) => ({ ...prev, [questionId]: true }));
     }
   }
@@ -114,6 +131,10 @@ export default function ResultsPage() {
       return items.filter((i) => !i.response?.selected_option_id);
     return items;
   }, [items, filter]);
+
+  const pageContent = useQuestionPage(supabase, filtered, page, pageSize, true)
+  const respById = useMemo(() => new Map(items.map(item => [item.id, item.response])), [items])
+  const reviewRows = pageContent.rows.map(q => ({ ...q, response: respById.get(q.id) }));
 
   if (loading)
     return (
@@ -133,11 +154,12 @@ export default function ResultsPage() {
           <Alert variant="destructive">
             <AlertDescription>{error}</AlertDescription>
           </Alert>
+          <Button className="mt-4" onClick={() => setRetry(n => n + 1)}>Retry loading results</Button>
         </div>
       </div>
     );
 
-  const total = (test?.total_questions || 0) * 2;
+  const total = (test?.total_questions || 0) * (test?.marks_per_question ?? 2);
   const accuracy =
     attempt.correct_count + attempt.incorrect_count > 0
       ? Math.round(
@@ -208,7 +230,10 @@ export default function ResultsPage() {
           </CardContent>
         </Card>
 
-        {/* Filters */}
+        {/* Filters and review are independently loaded; summary stays visible. */}
+        {listLoading ? <div className="flex gap-2 items-center text-muted-foreground"><Loader2 className="h-4 w-4 animate-spin" />Loading question review…</div> :
+        listError ? <Alert variant="destructive"><AlertDescription>{listError} <Button variant="outline" size="sm" onClick={() => setRetry(n => n + 1)}>Retry review</Button></AlertDescription></Alert> : <>
+        {bookmarkError && <Alert variant="destructive" className="mb-4"><AlertDescription>Bookmark failed: {bookmarkError}</AlertDescription></Alert>}
         <div className="flex flex-wrap gap-2 mb-4">
           {[
             ["all", `All (${items.length})`],
@@ -245,7 +270,10 @@ export default function ResultsPage() {
           </div>
         )}
         <div className="space-y-4">
-          {filtered.slice(page * pageSize, (page + 1) * pageSize).map((q) => {
+          {pageContent.loading && <div className="flex gap-2 items-center text-muted-foreground"><Loader2 className="h-4 w-4 animate-spin" />Loading review page…</div>}
+          {pageContent.error && <Alert variant="destructive"><AlertDescription>{pageContent.error} <Button variant="outline" size="sm" onClick={pageContent.retry}>Retry review page</Button></AlertDescription></Alert>}
+          {!filtered.length && <div className="text-muted-foreground">No questions match this filter.</div>}
+          {reviewRows.map((q) => {
             const selected = q.response?.selected_option_id;
             const correct = q.answer?.correct_option_id;
             const isDropped = q.answer_status === "dropped";
@@ -408,6 +436,7 @@ export default function ResultsPage() {
             );
           })}
         </div>
+        </>}
       </div>
     </div>
   );

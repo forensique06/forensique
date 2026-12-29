@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import vm from 'node:vm'
 import { fetchAllRows, requireRows, writeBatches, chooseRandomIds, assertCompleteTest } from '../lib/tests/pagination.mjs'
-import { loadTestContent, loadAttemptResponses, loadAnalyticsResponses } from '../lib/tests/load-test.mjs'
+import { loadTestManifest, loadQuestionContent, loadAttemptResponses, loadAnalyticsResponses, createQuestionPageCache, remainingSeconds, validateManifestResponses, ATTEMPT_PAGE_SIZE, REVIEW_PAGE_SIZE } from '../lib/tests/load-test.mjs'
 import { createResponseSaver } from '../lib/tests/response-saver.mjs'
 
 const bank = Array.from({length: 3275}, (_, i) => ({
@@ -13,7 +13,12 @@ const bank = Array.from({length: 3275}, (_, i) => ({
 }))
 const user = {id:'test-user'}
 function mockDb(cap=137) {
-  const tables = {questions: [...bank, {id:'draft',status:'draft'}], tests: [], test_questions: [], test_attempts: [], attempt_responses: []}
+  const tables = {questions: [...bank, {id:'draft',status:'draft'}], tests: [], test_questions: [], test_attempts: [], attempt_responses: [],
+    question_options: bank.flatMap(q=>[{id:q.id+'b',question_id:q.id,sort_order:2},{id:q.id+'a',question_id:q.id,sort_order:1}]),
+    question_statements: [], question_match_items: [], passages: [],
+    answers: bank.map(q=>({question_id:q.id,correct_option_id:'A'})),
+    units: [{id:'u1',name:'Unit 1'},{id:'u2',name:'Unit 2'}],topics:[],subtopics:[],
+  }
   let next=0
   const calls = []
   const failure = {}
@@ -49,13 +54,6 @@ function mockDb(cap=137) {
         if(single)return {data:matching[0]||null,error:null}
         const data=matching.slice(offset,Math.min(end+1,offset+cap)).map(row=>{
           if(table==='attempt_responses'&&selection.includes('test_attempts!inner')) return {...row,questions:bank.find(q=>q.id===row.question_id)}
-          if(table==='test_questions'&&selection.includes('questions(')){
-            const question={...bank.find(q=>q.id===row.question_id),
-              question_options:[{id:'b',sort_order:2},{id:'a',sort_order:1}],
-              question_statements:[],question_match_items:[],passages:null}
-            if(selection.includes('answers(*)'))Object.assign(question,{answers:{correct_option_id:'A'},units:{name:'Unit'},topics:null,subtopics:null})
-            return {...row,questions:question}
-          }
           return row
         })
         return {data,error:null}
@@ -119,12 +117,17 @@ for (const n of [1,100,150,1001,3275,5000]) test('custom create, start, resume a
   const resumed=await handleCreateAttempt(req({test_id:testId}))
   assert.equal(resumed.body.resumed,true);assert.equal(resumed.body.attempt_id,attemptId)
   assert.equal(db.tables.attempt_responses.length,expected);assert.equal(db.tables.attempt_responses[0].selected_option_id,'A')
-  const [content,responses]=await Promise.all([loadTestContent(db,testId,expected),loadAttemptResponses(db,attemptId)])
-  assert.equal(content.length,expected);assert.equal(responses.length,expected)
-  assert.equal(content.at(-1).sequence_number,expected);assert.equal(content[0].options[0].id,'a')
+  const [manifest,responses]=await Promise.all([loadTestManifest(db,testId,expected),loadAttemptResponses(db,attemptId)])
+  assert.equal(manifest.length,expected);assert.equal(responses.length,expected)
+  validateManifestResponses(manifest,responses)
+  const content=await loadQuestionContent(db,manifest.slice(0,ATTEMPT_PAGE_SIZE))
+  assert.equal(content.length,Math.min(expected,ATTEMPT_PAGE_SIZE))
+  assert.equal(content[0].options[0].id,content[0].id+'a')
   assert.ok(!('answer' in content[0]))
-  const review=await loadTestContent(db,testId,expected,true)
-  assert.equal(review.length,expected);assert.equal(review.at(-1).answer.correct_option_id,'A')
+  assert.ok(!db.calls.some(c=>c.table==='answers'))
+  const review=await loadQuestionContent(db,manifest.slice(-REVIEW_PAGE_SIZE),true)
+  assert.equal(review.length,Math.min(expected,REVIEW_PAGE_SIZE));assert.equal(review.at(-1).answer.correct_option_id,'A')
+  assert.equal(review.at(-1).sequence_number,expected)
 })
 test('filters are applied to all pages, smaller pool clamps count, empty pool fails',async()=>{
   const db=mockDb(),{handleCustomTestCreate}=handlers(db)
@@ -188,4 +191,27 @@ test('analytics includes all submitted responses beyond the API cap, without act
   assert.equal((await loadAnalyticsResponses(db,user.id)).length,3275)
   db.tables.test_attempts[0].status='in_progress'
   assert.equal((await loadAnalyticsResponses(db,user.id)).length,0)
+})
+
+test('page loader fails closed for missing content, rejects oversized page, retries and deduplicates prefetch', async()=>{
+  const db=mockDb(3), members=bank.slice(0,10).map((q,i)=>({id:q.id,sequence_number:i+1}))
+  const cache=createQuestionPageCache(page=>loadQuestionContent(db,page))
+  db.failure.questions=()=>true
+  await assert.rejects(cache(0,members),e=>e.message==='injected failure')
+  delete db.failure.questions
+  const a=cache(0,members), b=cache(0,members)
+  assert.equal(a,b)
+  const rows=await a
+  assert.equal(rows.length,10)
+  assert.deepEqual(rows.map(q=>q.id),members.map(q=>q.id))
+  await assert.rejects(loadQuestionContent(db,bank.slice(0,21)),/safe batch size/)
+  await assert.rejects(loadQuestionContent(db,[{id:'missing',sequence_number:1}]),/unavailable/)
+})
+test('deadline is wall-clock based and invalid times never initialize to zero',()=>{
+  const start='2026-12-29T12:00:00Z', now=Date.parse(start)
+  assert.equal(remainingSeconds(start,950,now+115000),950*60-115)
+  assert.equal(remainingSeconds(start,950,now+950*60000),0)
+  assert.equal(remainingSeconds(start,950,now+950*60000+10000),0)
+  assert.throws(()=>remainingSeconds('bad',950,now),/deadline/)
+  assert.throws(()=>remainingSeconds(start,0,now),/deadline/)
 })
