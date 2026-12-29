@@ -9,8 +9,9 @@ now=lambda:time.strftime('%Y-%m-%dT%H:%M:%SZ',time.gmtime())
 unit='40000000-0000-0000-0000-000000000001'
 Q=[{'id':str(uuid.UUID(int=i+100)),'question_code':f'Q{i}','question_text':f'Synthetic question {i}', 'status':'published','unit_id':unit,'content_format':'plain','is_negative_framing':False,'answer_status':'valid','passage_id':None,'difficulty':'medium','topic_id':None,'subtopic_id':None} for i in range(1,3276)]
 QMAP={q['id']:q for q in Q}
-DB={'profiles':[{'id':U,'role':'admin','full_name':'Fixture Admin'}],'subscriptions':[],'units':[{'id':unit,'name':'Unit 1','sort_order':1}],'topics':[],'subtopics':[],'questions':Q,'tests':[],'test_questions':[],'test_attempts':[],'attempt_responses':[],'bookmarks':[]}
+DB={'question_options':[{'id':q['id']+'-'+o.lower(),'question_id':q['id'],'option_id':o,'option_text':'Option '+o,'sort_order':i} for q in Q for i,o in enumerate(['A','B'],1)],'question_statements':[],'question_match_items':[],'passages':[],'answers':[{'question_id':q['id'],'correct_option_id':'A'} for q in Q],'profiles':[{'id':U,'role':'admin','full_name':'Fixture Admin'}],'subscriptions':[],'units':[{'id':unit,'name':'Unit 1','sort_order':1}],'topics':[],'subtopics':[],'questions':Q,'tests':[],'test_questions':[],'test_attempts':[],'attempt_responses':[],'bookmarks':[]}
 lock=threading.RLock()
+failures={}
 def match(r,args):
  for k,vs in args.items():
   if k in ('select','order','offset','limit','on_conflict'):continue
@@ -52,10 +53,16 @@ class Handler(BaseHTTPRequestHandler):
      rows=[r for r in DB['attempt_responses'] if r['attempt_id']==a['id']]
      for r in rows:r['is_correct']=None if not r.get('selected_option_id') else r['selected_option_id']=='A'
      n=sum(r['is_correct'] is True for r in rows);bad=sum(r['is_correct'] is False for r in rows);skip=len(rows)-n-bad
-     a.update(status='submitted',score=n*2,correct_count=n,incorrect_count=bad,unattempted_count=skip,time_taken_seconds=10)
+     a.update(status='auto_submitted' if payload.get('p_auto') else 'submitted',score=n*2,correct_count=n,incorrect_count=bad,unattempted_count=skip,time_taken_seconds=10)
     return self.send(data={'ok':True,'score':n*2,'correct':n,'incorrect':bad,'unattempted':skip})
+   if p.path=='/fixture/expire':
+    DB['test_attempts'][-1]['started_at']='2000-01-01T00:00:00Z'
+    return self.send(data={'ok':True})
+   if p.path=='/fixture/fail':
+    failures.update(payload or {})
+    return self.send(data=failures)
    if p.path=='/fixture/check':
-    return self.send(data={k:len(v) for k,v in DB.items()})
+    return self.send(data={**{k:len(v) for k,v in DB.items()},'attempt_statuses':[a['status'] for a in DB['test_attempts']]})
    if not p.path.startswith('/rest/v1/'):return self.send(404,{'error':'unknown route'})
    table=p.path.split('/')[-1]
    with lock:
@@ -69,6 +76,12 @@ class Handler(BaseHTTPRequestHandler):
       offset,finish=map(int,self.headers['Range'].split('-'));lim=finish-offset+1
      matched=matched[offset:offset+min(137,lim)]
      sel=args.get('select',['*'])[0];data=[]
+     if table=='questions' and 'question_text' in sel:
+      key='review' if 'explanation' in sel else 'content'
+      if failures.get(key):
+       return self.send(500,{'message':'canceling statement due to statement timeout','code':'57014'})
+     if table=='test_questions' and failures.get('manifest'):
+      return self.send(500,{'message':'canceling statement due to statement timeout','code':'57014'})
      for r in matched:
       x=dict(r)
       if table=='test_attempts' and 'tests(' in sel:x['tests']=next((t for t in DB['tests'] if t['id']==r['test_id']),None)
