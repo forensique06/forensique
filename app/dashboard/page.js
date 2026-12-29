@@ -4,6 +4,8 @@ import { useEffect, useState, Suspense } from "react";
 import Link from "next/link";
 import { useRouter, useSearchParams } from "next/navigation";
 import { getSupabaseBrowser } from "@/lib/supabase/browser";
+import { fetchAllRows } from "@/lib/tests/pagination.mjs";
+import { isOwnCustomTest, splitDashboardTests } from "@/lib/tests/dashboard-tests.mjs";
 import SiteHeader from "@/components/site-header";
 import SiteFooter from "@/components/site-footer";
 import { Button } from "@/components/ui/button";
@@ -279,7 +281,7 @@ function DashboardInner() {
 
         setUser(user);
 
-        const [{ data: prof }, { data: ts }, { data: at }, { data: subs }] =
+        const [{ data: prof }, { data: ts, error: testsError }, { data: at }, { data: subs }] =
           await Promise.all([
             supabase
               .from("profiles")
@@ -287,14 +289,14 @@ function DashboardInner() {
               .eq("id", user.id)
               .maybeSingle(),
 
-            supabase
+            fetchAllRows(() => supabase
               .from("tests")
               .select(
                 "id, test_id, title, test_type, total_questions, duration_minutes, marks_per_question, is_premium, is_user_generated, created_by, status, created_at",
               )
               .eq("status", "published")
               .or(`is_user_generated.eq.false,created_by.eq.${user.id}`)
-              .order("created_at", { ascending: false }),
+              .order("created_at", { ascending: false }).order("id")),
 
             supabase
               .from("test_attempts")
@@ -336,9 +338,12 @@ function DashboardInner() {
 
         setProfile(prof);
 
-        // ONLY NEW BEHAVIOR:
-        // Sort the already-authorized tests by actual exam date.
-        setTests(sortTestsNewestFirst(ts || []));
+        // Preserve public exam-date sorting; custom tests are sorted separately.
+        if (testsError) {
+          setDeleteError("Unable to load tests: " + testsError.message);
+        } else {
+          setTests(sortTestsNewestFirst(ts || []));
+        }
 
         setAttempts(at || []);
         setSubscription(getCurrentSubscription(subs));
@@ -534,6 +539,90 @@ function DashboardInner() {
       subscription.status === "active" &&
       new Date(subscription.expires_at) > new Date() &&
       subscription.plans?.features?.tests === true);
+
+  const { availableTests, myCustomTests } = splitDashboardTests(tests, user?.id);
+
+  function renderTestCard(test) {
+    const gated = test.is_premium && !isTestEntitled;
+    const ownCustomTest = isOwnCustomTest(test, user?.id);
+    return (
+      <Card key={test.id} className={gated ? "opacity-70" : ""}>
+        <CardHeader>
+          <div className="flex items-start justify-between gap-3">
+            <div className="min-w-0">
+              <CardTitle className="text-base break-words">
+                {test.title}
+              </CardTitle>
+
+              <CardDescription>
+                {test.total_questions} questions ·{" "}
+                {test.duration_minutes} min ·{" "}
+                {test.test_type.replace("_", " ")}
+              </CardDescription>
+            </div>
+
+            <div className="flex items-center gap-2 shrink-0">
+              {!test.is_premium && (
+                <Badge variant="secondary">Free</Badge>
+              )}
+
+              {test.is_premium && !isSubActive && (
+                <Badge variant="outline">Premium</Badge>
+              )}
+            </div>
+          </div>
+        </CardHeader>
+
+        <CardContent>
+          <div className="flex gap-2">
+            {gated ? (
+              <Link href="/pricing" className="flex-1">
+                <Button
+                  variant="outline"
+                  size="sm"
+                  className="w-full"
+                >
+                  Subscribe to unlock
+                </Button>
+              </Link>
+            ) : (
+              <Button
+                size="sm"
+                onClick={() => startAttempt(test.id)}
+                disabled={starting === test.id}
+                className="gap-2 flex-1"
+              >
+                {starting === test.id ? (
+                  <Loader2 className="h-4 w-4 animate-spin" />
+                ) : (
+                  <PlayCircle className="h-4 w-4" />
+                )}
+                Start attempt
+              </Button>
+            )}
+
+            {ownCustomTest && (
+              <Button
+                type="button"
+                size="sm"
+                variant="destructive"
+                onClick={() => {
+                  setDeleteError(null);
+                  setDeleteTarget(test);
+                }}
+                className="gap-2"
+                aria-label={`Delete ${test.title}`}
+                title="Delete custom test"
+              >
+                <Trash2 className="h-4 w-4" />
+                <span className="hidden sm:inline">Delete</span>
+              </Button>
+            )}
+          </div>
+        </CardContent>
+      </Card>
+    );
+  }
 
   return (
     <>
@@ -740,32 +829,14 @@ function DashboardInner() {
         )}
 
         {/* AVAILABLE TESTS */}
-        <div className="mb-10">
+        <section aria-labelledby="available-tests-heading" className="mb-10">
           <div className="flex items-center justify-between mb-3">
-            <h2 className="text-sm font-semibold text-muted-foreground uppercase tracking-wider">
+            <h2 id="available-tests-heading" className="text-sm font-semibold text-muted-foreground uppercase tracking-wider">
               Available tests
             </h2>
-
-            {isTestEntitled ? (
-              <Link
-                href="/custom-test"
-                className="text-xs text-primary hover:underline inline-flex items-center gap-1"
-              >
-                <Sparkles className="h-3 w-3" />
-                Build a custom test
-              </Link>
-            ) : (
-              <Link
-                href="/pricing"
-                className="text-xs text-primary hover:underline inline-flex items-center gap-1"
-              >
-                <Sparkles className="h-3 w-3" />
-                Custom test · Premium
-              </Link>
-            )}
           </div>
 
-          {tests.length === 0 ? (
+          {availableTests.length === 0 ? (
             <Card>
               <CardContent className="pt-6 text-center text-sm text-muted-foreground">
                 No tests published yet.
@@ -788,97 +859,47 @@ function DashboardInner() {
             </Card>
           ) : (
             <div className="grid gap-3 md:grid-cols-2">
-              {tests.map((test) => {
-                const isAdmin = profile?.role === "admin";
-
-                const gated = test.is_premium && !isTestEntitled;
-
-                const isOwnCustomTest =
-                  test.is_user_generated === true &&
-                  test.test_type === "custom" &&
-                  test.created_by === user?.id;
-
-                return (
-                  <Card key={test.id} className={gated ? "opacity-70" : ""}>
-                    <CardHeader>
-                      <div className="flex items-start justify-between gap-3">
-                        <div className="min-w-0">
-                          <CardTitle className="text-base">
-                            {test.title}
-                          </CardTitle>
-
-                          <CardDescription>
-                            {test.total_questions} questions ·{" "}
-                            {test.duration_minutes} min ·{" "}
-                            {test.test_type.replace("_", " ")}
-                          </CardDescription>
-                        </div>
-
-                        <div className="flex items-center gap-2 shrink-0">
-                          {!test.is_premium && (
-                            <Badge variant="secondary">Free</Badge>
-                          )}
-
-                          {test.is_premium && !isSubActive && (
-                            <Badge variant="outline">Premium</Badge>
-                          )}
-                        </div>
-                      </div>
-                    </CardHeader>
-
-                    <CardContent>
-                      <div className="flex gap-2">
-                        {gated ? (
-                          <Link href="/pricing" className="flex-1">
-                            <Button
-                              variant="outline"
-                              size="sm"
-                              className="w-full"
-                            >
-                              Subscribe to unlock
-                            </Button>
-                          </Link>
-                        ) : (
-                          <Button
-                            size="sm"
-                            onClick={() => startAttempt(test.id)}
-                            disabled={starting === test.id}
-                            className="gap-2 flex-1"
-                          >
-                            {starting === test.id ? (
-                              <Loader2 className="h-4 w-4 animate-spin" />
-                            ) : (
-                              <PlayCircle className="h-4 w-4" />
-                            )}
-                            Start attempt
-                          </Button>
-                        )}
-
-                        {isOwnCustomTest && (
-                          <Button
-                            type="button"
-                            size="sm"
-                            variant="destructive"
-                            onClick={() => {
-                              setDeleteError(null);
-                              setDeleteTarget(test);
-                            }}
-                            className="gap-2"
-                            aria-label={`Delete ${test.title}`}
-                            title="Delete custom test"
-                          >
-                            <Trash2 className="h-4 w-4" />
-                            <span className="hidden sm:inline">Delete</span>
-                          </Button>
-                        )}
-                      </div>
-                    </CardContent>
-                  </Card>
-                );
-              })}
+              {availableTests.map(renderTestCard)}
             </div>
           )}
-        </div>
+        </section>
+
+        {/* MY CUSTOM TESTS */}
+        <section aria-labelledby="my-custom-tests-heading" className="mb-10">
+          <div className="flex items-center justify-between mb-3">
+            <h2 id="my-custom-tests-heading" className="text-sm font-semibold text-muted-foreground uppercase tracking-wider">
+              My custom tests
+            </h2>
+            {isTestEntitled ? (
+              <Link
+                href="/custom-test"
+                className="text-xs text-primary hover:underline inline-flex items-center gap-1"
+              >
+                <Sparkles className="h-3 w-3" />
+                Build a custom test
+              </Link>
+            ) : (
+              <Link
+                href="/pricing"
+                className="text-xs text-primary hover:underline inline-flex items-center gap-1"
+              >
+                <Sparkles className="h-3 w-3" />
+                Custom test · Premium
+              </Link>
+            )}
+          </div>
+          {myCustomTests.length === 0 ? (
+            <Card>
+              <CardContent className="pt-6 text-center text-sm text-muted-foreground">
+                No custom tests yet.
+              </CardContent>
+            </Card>
+          ) : (
+            <div className="grid gap-3 md:grid-cols-2">
+              {myCustomTests.map(renderTestCard)}
+            </div>
+          )}
+        </section>
 
         {/* RECENT ATTEMPTS */}
         {submitted.length > 0 && (

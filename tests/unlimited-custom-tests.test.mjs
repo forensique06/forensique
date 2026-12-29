@@ -4,6 +4,8 @@ import { readFileSync } from 'node:fs'
 import vm from 'node:vm'
 import { fetchAllRows, requireRows, writeBatches, chooseRandomIds, assertCompleteTest } from '../lib/tests/pagination.mjs'
 import { loadTestManifest, loadQuestionContent, loadAttemptResponses, loadAnalyticsResponses, createQuestionPageCache, remainingSeconds, validateManifestResponses, ATTEMPT_PAGE_SIZE, REVIEW_PAGE_SIZE } from '../lib/tests/load-test.mjs'
+import { customTestScope, customTestTitle } from '../lib/tests/custom-test-title.mjs'
+import { splitDashboardTests, isOwnCustomTest } from '../lib/tests/dashboard-tests.mjs'
 import { createResponseSaver } from '../lib/tests/response-saver.mjs'
 
 const bank = Array.from({length: 3275}, (_, i) => ({
@@ -17,7 +19,7 @@ function mockDb(cap=137) {
     question_options: bank.flatMap(q=>[{id:q.id+'b',question_id:q.id,sort_order:2},{id:q.id+'a',question_id:q.id,sort_order:1}]),
     question_statements: [], question_match_items: [], passages: [],
     answers: bank.map(q=>({question_id:q.id,correct_option_id:'A'})),
-    units: [{id:'u1',name:'Unit 1'},{id:'u2',name:'Unit 2'}],topics:[],subtopics:[],
+    units: [{id:'u10',name:'Unit 10',sort_order:10},{id:'u2',name:'Unit 2',sort_order:2},{id:'u1',name:'Unit 1',sort_order:1}],topics:[],subtopics:[],
   }
   let next=0
   const calls = []
@@ -76,7 +78,7 @@ function handlers(db, entitled=true){
   const code=source.slice(start,end)
   // Exercise the actual production handlers with an isolated in-memory PostgREST mock.
   const context={getUserFromRequest:async req => req.headers.get('authorization')==='Bearer valid'?user:null,
-    getSupabaseAdmin:()=>db,getTestEntitlement:async()=>({allowed:entitled}),fetchAllRows,writeBatches,chooseRandomIds,
+    getSupabaseAdmin:()=>db,getTestEntitlement:async()=>({allowed:entitled}),fetchAllRows,writeBatches,chooseRandomIds,customTestScope,customTestTitle,
     NextResponse:{json:(body,{status=200}={})=>({status,body})},Date,Math,Number}
   vm.createContext(context)
   return vm.runInContext(code+'\n;({handleCreateAttempt,handleCustomTestCreate})',context)
@@ -104,7 +106,7 @@ for (const n of [1,100,150,1001,3275,5000]) test('custom create, start, resume a
   const expected=Math.min(n,3275)
   assert.equal(created.status,200);assert.equal(created.body.total,expected)
   const testId=created.body.test_uuid,t=db.tables.tests[0]
-  assert.equal(t.total_questions,expected);assert.equal(t.duration_minutes,Math.max(10,expected))
+  assert.equal(t.title,`All units · ${expected} Q`);assert.equal(t.total_questions,expected);assert.equal(t.duration_minutes,Math.max(10,expected))
   assert.equal(db.tables.test_questions.length,expected)
   assert.equal(new Set(db.tables.test_questions.map(r=>r.question_id)).size,expected)
   assert.equal(db.tables.test_questions.at(-1).sequence_number,expected)
@@ -132,7 +134,7 @@ for (const n of [1,100,150,1001,3275,5000]) test('custom create, start, resume a
 test('filters are applied to all pages, smaller pool clamps count, empty pool fails',async()=>{
   const db=mockDb(),{handleCustomTestCreate}=handlers(db)
   const r=await handleCustomTestCreate(req({count:2000,unit_ids:['u1'],topic_ids:['t1'],difficulties:['easy']}))
-  assert.equal(r.body.total,300)
+  assert.equal(r.body.total,300);assert.equal(db.tables.tests[0].title,'Unit 1 · 300 Q')
   assert.ok(db.tables.test_questions.every(r=>bank.find(q=>q.id===r.question_id).difficulty==='easy'))
   assert.equal((await handleCustomTestCreate(req({count:10,unit_ids:['missing']}))).status,400)
 })
@@ -214,4 +216,42 @@ test('deadline is wall-clock based and invalid times never initialize to zero',(
   assert.equal(remainingSeconds(start,950,now+950*60000+10000),0)
   assert.throws(()=>remainingSeconds('bad',950,now),/deadline/)
   assert.throws(()=>remainingSeconds(start,0,now),/deadline/)
+})
+
+test('titles use selected units in numerical order and actual saved question count',async()=>{
+  const db=mockDb(),{handleCustomTestCreate}=handlers(db)
+  for(const [ids,count,title] of [
+    [['u1'],150,'Unit 1 · 150 Q'],
+    [['u10','u2','u2'],793,'Unit 2, 10 · 793 Q'],
+    [['u2','u1'],1,'Unit 1, 2 · 1 Q'],
+    [['u10','u2','u1'],500,'All units · 500 Q'],
+    [[],500,'All units · 500 Q'],
+    [['u1'],2000,'Unit 1 · 1200 Q']
+  ]){
+    const r=await handleCustomTestCreate(req({count,unit_ids:ids}))
+    assert.equal(r.status,200);assert.equal(db.tables.tests.at(-1).title,title)
+  }
+  assert.equal(customTestTitle(customTestScope(['8','10'],[{id:'10',name:'Unit 10'},{id:'1',name:'Unit 1'},{id:'8',name:'Unit 8'}]),793),'Unit 8, 10 · 793 Q')
+})
+test('invalid selections and catalogue failure create no test',async()=>{
+  const db=mockDb(),{handleCustomTestCreate}=handlers(db)
+  for(const ids of [['missing'],[null],[''],['u1','missing']]){
+    assert.equal((await handleCustomTestCreate(req({count:10,unit_ids:ids}))).status,400)
+  }
+  db.failure.units=()=>true
+  assert.equal((await handleCustomTestCreate(req({count:10,unit_ids:['u1']}))).status,500)
+  assert.equal(db.tables.tests.length,0);assert.equal(db.tables.test_questions.length,0)
+})
+test('dashboard keeps public exam order, shows only own published custom tests newest first',()=>{
+  const exam=(id)=>({id,status:'published',test_type:'previous_year',is_user_generated:false})
+  const custom=(id,created_by,created_at,extra={})=>({id,created_by,created_at,status:'published',test_type:'custom',is_user_generated:true,...extra})
+  const newest=custom('new','me','2026-12-29'),old=custom('old','me','2026-01-01')
+  const input=[exam('2025'),old,custom('other','other','2026-12-30'),exam('2024'),newest,
+    custom('draft','me','2026-12-30',{status:'draft'}),custom('wrong','me','2026-12-30',{test_type:'mock'}),{...exam('draft-public'),status:'draft'}]
+  const result=splitDashboardTests(input,'me')
+  assert.deepEqual(result.availableTests.map(t=>t.id),['2025','2024'])
+  assert.deepEqual(result.myCustomTests.map(t=>t.id),['new','old'])
+  assert.equal(isOwnCustomTest(newest,'other'),false)
+  assert.deepEqual(splitDashboardTests(input,null).myCustomTests,[])
+  assert.deepEqual(splitDashboardTests([],'me'),{availableTests:[],myCustomTests:[]})
 })
