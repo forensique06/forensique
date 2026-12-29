@@ -19,6 +19,12 @@ with sync_playwright() as p:
  expect(page.get_by_text('3,275',exact=True)).to_be_visible(timeout=15000)
  page.get_by_role('button',name='All matching').click()
  expect(page.get_by_text('3275-question',exact=False)).to_be_visible()
+ # Over-limit request: show the clamped count, without a redundant warning.
+ page.locator('#count').fill('4000')
+ expect(page.get_by_text('3275-question',exact=False)).to_be_visible()
+ expect(page.get_by_text('6550 marks',exact=False)).to_be_visible()
+ expect(page.get_by_text('test will be shorter',exact=False)).to_have_count(0)
+ expect(page.get_by_role('button',name='Build & start')).to_be_enabled()
  fail(content=True)
  page.get_by_role('button',name='Build & start').click()
  page.wait_for_url('**/attempt/**',timeout=60000)

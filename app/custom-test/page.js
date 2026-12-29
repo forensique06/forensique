@@ -6,7 +6,6 @@ import { getSupabaseBrowser } from '@/lib/supabase/browser'
 import SiteHeader from '@/components/site-header'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
-import { Badge } from '@/components/ui/badge'
 import { Alert, AlertDescription } from '@/components/ui/alert'
 import { Checkbox } from '@/components/ui/checkbox'
 import { Label } from '@/components/ui/label'
@@ -233,9 +232,6 @@ export default function CustomTestBuilderPage() {
                 <div className="text-5xl font-bold my-2">
                   {matchLoading ? <Loader2 className="h-8 w-8 mx-auto animate-spin text-muted-foreground"/> : matchCount.toLocaleString()}
                 </div>
-                {matchCount > 0 && matchCount < count && (
-                  <Badge variant="secondary" className="mb-3">Only {matchCount} available — test will be shorter</Badge>
-                )}
                 <div className="text-sm text-muted-foreground mb-4">Building a <strong>{Math.min(count, matchCount) || count}-question</strong> test · {Math.min(count, matchCount) * 2 || count * 2} marks · no negative marking</div>
                 <Button className="w-full gap-2" onClick={build} disabled={!canBuild}>
                   {creating ? <Loader2 className="h-4 w-4 animate-spin"/> : <PlayCircle className="h-4 w-4"/>}
