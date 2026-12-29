@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import vm from 'node:vm'
 import { fetchAllRows, requireRows, writeBatches, chooseRandomIds, assertCompleteTest } from '../lib/tests/pagination.mjs'
-import { loadTestContent, loadAttemptResponses } from '../lib/tests/load-test.mjs'
+import { loadTestContent, loadAttemptResponses, loadAnalyticsResponses } from '../lib/tests/load-test.mjs'
 import { createResponseSaver } from '../lib/tests/response-saver.mjs'
 
 const bank = Array.from({length: 3275}, (_, i) => ({
@@ -48,6 +48,7 @@ function mockDb(cap=137) {
         matching=matching.sort((a,b)=>{for(const k of sort){if(a[k]<b[k])return -1;if(a[k]>b[k])return 1}return 0})
         if(single)return {data:matching[0]||null,error:null}
         const data=matching.slice(offset,Math.min(end+1,offset+cap)).map(row=>{
+          if(table==='attempt_responses'&&selection.includes('test_attempts!inner')) return {...row,questions:bank.find(q=>q.id===row.question_id)}
           if(table==='test_questions'&&selection.includes('questions(')){
             const question={...bank.find(q=>q.id===row.question_id),
               question_options:[{id:'b',sort_order:2},{id:'a',sort_order:1}],
@@ -60,7 +61,7 @@ function mockDb(cap=137) {
         return {data,error:null}
       }
       const builder={
-        select(str){selection=str;return this},eq(k,v){filters.push(r=>r[k]===v);return this},in(k,v){filters.push(r=>v.includes(r[k]));return this},
+        select(str){selection=str;return this},eq(k,v){filters.push(r=>k.startsWith('test_attempts.') ? tables.test_attempts.find(a=>a.id===r.attempt_id)?.[k.split('.')[1]]===v : r[k]===v);return this},neq(k,v){filters.push(r=>k.startsWith('test_attempts.') ? tables.test_attempts.find(a=>a.id===r.attempt_id)?.[k.split('.')[1]]!==v : r[k]!==v);return this},in(k,v){filters.push(r=>v.includes(r[k]));return this},
         order(k){sort.push(k);return this},range(a,b){offset=a;end=b;return this},
         insert(v){operation='insert';values=v;return this},upsert(v,o){operation='upsert';values=v;ignoreDuplicates=o.ignoreDuplicates;return this},
         delete(){operation='delete';return this},single(){single=true;return this},maybeSingle(){single=true;return this},
@@ -177,4 +178,14 @@ test('flush saves only pending answers, handles failed autosave and preserves la
   assert.equal(writes.length,3275)
   assert.equal(writes.find(r=>r[0]==='q1')[1].selected_option_id,'B')
   await saver.flush();assert.equal(writes.length,3275);saver.dispose()
+})
+
+test('analytics includes all submitted responses beyond the API cap, without active attempts',async()=>{
+  const db=mockDb(),h=handlers(db)
+  const created=await h.handleCustomTestCreate(req({count:3275}))
+  const started=await h.handleCreateAttempt(req({test_id:created.body.test_uuid}))
+  db.tables.test_attempts[0].status='submitted'
+  assert.equal((await loadAnalyticsResponses(db,user.id)).length,3275)
+  db.tables.test_attempts[0].status='in_progress'
+  assert.equal((await loadAnalyticsResponses(db,user.id)).length,0)
 })

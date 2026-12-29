@@ -15,7 +15,12 @@ def match(r,args):
  for k,vs in args.items():
   if k in ('select','order','offset','limit','on_conflict'):continue
   for v in vs:
-   if v.startswith('eq.') and str(r.get(k)).lower()!=v[3:].lower():return False
+   value=r.get(k)
+   if k.startswith('test_attempts.'):
+    parent=next((a for a in DB['test_attempts'] if a['id']==r.get('attempt_id')), {})
+    value=parent.get(k.split('.')[1])
+   if v.startswith('eq.') and str(value).lower()!=v[3:].lower():return False
+   if v.startswith('neq.') and str(value).lower()==v[4:].lower():return False
    if v.startswith('in.(') and str(r.get(k)) not in v[4:-1].split(','):return False
  return True
 class Handler(BaseHTTPRequestHandler):
@@ -67,6 +72,7 @@ class Handler(BaseHTTPRequestHandler):
      for r in matched:
       x=dict(r)
       if table=='test_attempts' and 'tests(' in sel:x['tests']=next((t for t in DB['tests'] if t['id']==r['test_id']),None)
+      if table=='attempt_responses' and 'test_attempts!inner' in sel:x['questions']=QMAP[r['question_id']]
       if table=='test_questions' and 'questions(' in sel:
        q=dict(QMAP[r['question_id']]); q.update(question_options=[{'id':q['id']+'-a','option_id':'A','option_text':'Option A','sort_order':1},{'id':q['id']+'-b','option_id':'B','option_text':'Option B','sort_order':2}],question_statements=[],question_match_items=[],passages=None)
        if 'answers(*)' in sel:q.update(answers={'question_id':q['id'],'correct_option_id':'A'},units={'name':'Unit 1'},topics=None,subtopics=None)

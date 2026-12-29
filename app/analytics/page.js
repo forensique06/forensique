@@ -3,6 +3,9 @@
 import { useEffect, useMemo, useState } from 'react'
 import { useRouter } from 'next/navigation'
 import { getSupabaseBrowser } from '@/lib/supabase/browser'
+import { requireRows } from '@/lib/tests/pagination.mjs'
+import { loadAnalyticsResponses } from '@/lib/tests/load-test.mjs'
+import { Alert, AlertDescription } from '@/components/ui/alert'
 import SiteHeader from '@/components/site-header'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
@@ -15,6 +18,7 @@ export default function AnalyticsPage() {
   const supabase = getSupabaseBrowser()
   const router = useRouter()
   const [loading, setLoading] = useState(true)
+  const [error, setError] = useState(null)
   const [attempts, setAttempts] = useState([])
   const [unitStats, setUnitStats] = useState([])
   const [subtopicStats, setSubtopicStats] = useState([])
@@ -22,33 +26,27 @@ export default function AnalyticsPage() {
 
   useEffect(() => {
     ;(async () => {
+      try {
       const { data: { user } } = await supabase.auth.getUser()
       if (!user) { router.replace('/auth'); return }
 
       // Fetch submitted attempts
-      const { data: att } = await supabase
+      const att = await requireRows(() => supabase
         .from('test_attempts')
         .select('id, submitted_at, score, correct_count, incorrect_count, unattempted_count, time_taken_seconds, test_id, tests(title, total_questions)')
         .eq('user_id', user.id)
         .neq('status', 'in_progress')
-        .order('submitted_at', { ascending: true })
+        .order('submitted_at', { ascending: true }).order('id'))
       setAttempts(att || [])
 
       if (!att?.length) { setLoading(false); return }
 
-      const attemptIds = att.map((a) => a.id)
-
-      // Load all responses + join to questions.unit_id/topic_id/subtopic_id
-      const { data: resp } = await supabase.from('attempt_responses').select('*').in('attempt_id', attemptIds)
-      const qIds = [...new Set((resp || []).map((r) => r.question_id))]
-      const [{ data: qs }, { data: units }, { data: topics }, { data: subtopics }] = await Promise.all([
-        supabase.from('questions').select('id, unit_id, topic_id, subtopic_id').in('id', qIds),
-        supabase.from('units').select('id, name, sort_order').order('sort_order'),
-        supabase.from('topics').select('id, name'),
-        supabase.from('subtopics').select('id, name'),
+      const [resp, units, subtopics] = await Promise.all([
+        loadAnalyticsResponses(supabase, user.id),
+        requireRows(() => supabase.from('units').select('id, name, sort_order').order('sort_order').order('id')),
+        requireRows(() => supabase.from('subtopics').select('id, name').order('id')),
       ])
 
-      const qById = Object.fromEntries((qs || []).map((q) => [q.id, q]))
       const unitById = Object.fromEntries((units || []).map((u) => [u.id, u]))
       const subtopicById = Object.fromEntries((subtopics || []).map((s) => [s.id, s.name]))
 
@@ -57,7 +55,7 @@ export default function AnalyticsPage() {
       const perSubtopic = {} // subtopic_name -> {attempted, correct}
 
       for (const r of (resp || [])) {
-        const q = qById[r.question_id]; if (!q) continue
+        const q = r.questions; if (!q) continue
         const unitName = unitById[q.unit_id]?.name || 'Uncategorised'
         const attempted = r.selected_option_id != null || r.is_correct === true // dropped q correct without selection
         const correct = r.is_correct === true
@@ -103,6 +101,7 @@ export default function AnalyticsPage() {
       setTimeByUnit(timeRows)
 
       setLoading(false)
+      } catch (e) { setError(e.message || String(e)); setLoading(false) }
     })()
   }, [supabase, router])
 
@@ -114,6 +113,8 @@ export default function AnalyticsPage() {
   })), [attempts])
 
   if (loading) return <div className="min-h-screen"><SiteHeader/><div className="p-16 flex justify-center gap-2 text-muted-foreground"><Loader2 className="h-4 w-4 animate-spin"/>Loading analytics…</div></div>
+
+  if (error) return <div className="min-h-screen"><SiteHeader/><div className="p-16 max-w-md mx-auto"><Alert variant="destructive"><AlertDescription>{error}</AlertDescription></Alert></div></div>
 
   if (attempts.length === 0) {
     return (

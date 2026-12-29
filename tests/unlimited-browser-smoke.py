@@ -35,5 +35,8 @@ with sync_playwright() as p:
  expect(page.get_by_text('Q3275.',exact=True)).to_be_visible()
  counts=json.load(urllib.request.urlopen('http://127.0.0.1:54321/fixture/check'))
  assert counts['test_questions']==3275 and counts['attempt_responses']==3275 and counts['tests']==1,counts
+ page.goto('http://127.0.0.1:3000/analytics')
+ expect(page.get_by_text('Performance analytics',exact=True)).to_be_visible(timeout=60000)
+ expect(page.get_by_text('Across 1 submitted attempt.',exact=True)).to_be_visible()
  print('PASS: browser sign-in, All matching, test creation, last-question navigation, autosave, reload/resume, submission, scoring summary and review for all 3275 questions.')
  browser.close()
