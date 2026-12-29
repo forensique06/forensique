@@ -7,9 +7,11 @@ TOKEN=b64({'alg':'HS256','typ':'JWT'})+'.'+b64({'sub':U,'role':'authenticated','
 USER={'id':U,'aud':'authenticated','role':'authenticated','email':'fixture@example.invalid','app_metadata':{},'user_metadata':{},'created_at':'2025-01-01T00:00:00Z'}
 now=lambda:time.strftime('%Y-%m-%dT%H:%M:%SZ',time.gmtime())
 unit='40000000-0000-0000-0000-000000000001'
-Q=[{'id':str(uuid.UUID(int=i+100)),'question_code':f'Q{i}','question_text':f'Synthetic question {i}', 'status':'published','unit_id':unit,'content_format':'plain','is_negative_framing':False,'answer_status':'valid','passage_id':None,'difficulty':'medium','topic_id':None,'subtopic_id':None} for i in range(1,3276)]
+unit2='40000000-0000-0000-0000-000000000002'
+unit10='40000000-0000-0000-0000-000000000010'
+Q=[{'id':str(uuid.UUID(int=i+100)),'question_code':f'Q{i}','question_text':f'Synthetic question {i}', 'status':'published','unit_id':[unit,unit2,unit10][i%3],'content_format':'plain','is_negative_framing':False,'answer_status':'valid','passage_id':None,'difficulty':'medium','topic_id':None,'subtopic_id':None} for i in range(1,3276)]
 QMAP={q['id']:q for q in Q}
-DB={'question_options':[{'id':q['id']+'-'+o.lower(),'question_id':q['id'],'option_id':o,'option_text':'Option '+o,'sort_order':i} for q in Q for i,o in enumerate(['A','B'],1)],'question_statements':[],'question_match_items':[],'passages':[],'answers':[{'question_id':q['id'],'correct_option_id':'A'} for q in Q],'profiles':[{'id':U,'role':'admin','full_name':'Fixture Admin'}],'subscriptions':[],'units':[{'id':unit,'name':'Unit 1','sort_order':1}],'topics':[],'subtopics':[],'questions':Q,'tests':[],'test_questions':[],'test_attempts':[],'attempt_responses':[],'bookmarks':[]}
+DB={'question_options':[{'id':q['id']+'-'+o.lower(),'question_id':q['id'],'option_id':o,'option_text':'Option '+o,'sort_order':i} for q in Q for i,o in enumerate(['A','B'],1)],'question_statements':[],'question_match_items':[],'passages':[],'answers':[{'question_id':q['id'],'correct_option_id':'A'} for q in Q],'profiles':[{'id':U,'role':'admin','full_name':'Fixture Admin'}],'subscriptions':[],'units':[{'id':unit,'name':'Unit 1','sort_order':1},{'id':unit2,'name':'Unit 2','sort_order':2},{'id':unit10,'name':'Unit 10','sort_order':10}],'topics':[],'subtopics':[],'questions':Q,'tests':[],'test_questions':[],'test_attempts':[],'attempt_responses':[],'bookmarks':[]}
 lock=threading.RLock()
 failures={}
 def match(r,args):
@@ -61,6 +63,11 @@ class Handler(BaseHTTPRequestHandler):
    if p.path=='/fixture/fail':
     failures.update(payload or {})
     return self.send(data=failures)
+   if p.path=='/fixture/dashboard':
+    with lock:
+     for i,title,year,owner,is_custom in [(1,'Public 2025',2025,None,False),(2,'Public 2024',2024,None,False),(3,'Unit 1 · 20 Q',None,U,True),(4,'Other user custom',None,'10000000-0000-0000-0000-000000000002',True)]:
+      DB['tests'].append({'id':str(uuid.UUID(int=i+50000)),'title':title,'year':year,'exam_year':year,'status':'published','created_at':'2024-01-01T00:00:00Z','created_by':owner,'is_user_generated':is_custom,'test_type':'custom' if is_custom else 'previous_year','is_premium':False,'total_questions':20,'duration_minutes':20})
+    return self.send(data={'ok':True})
    if p.path=='/fixture/check':
     return self.send(data={**{k:len(v) for k,v in DB.items()},'attempt_statuses':[a['status'] for a in DB['test_attempts']]})
    if not p.path.startswith('/rest/v1/'):return self.send(404,{'error':'unknown route'})
@@ -101,6 +108,7 @@ class Handler(BaseHTTPRequestHandler):
      for r in batch:
       r=dict(r)
       if table in ('tests','test_attempts'):r['id']=str(uuid.uuid4())
+      if table=='tests':r.setdefault('created_at',now())
       if table=='test_attempts':r.setdefault('started_at',now())
       if table=='attempt_responses':
        if any(x['attempt_id']==r['attempt_id'] and x['question_id']==r['question_id'] for x in rows):continue

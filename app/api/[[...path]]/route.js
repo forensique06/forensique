@@ -4,6 +4,7 @@ import Razorpay from "razorpay";
 import { getSupabaseAdmin } from "@/lib/supabase/admin";
 import { getTestEntitlement } from "@/lib/auth/entitlements";
 import { fetchAllRows, writeBatches, chooseRandomIds } from "@/lib/tests/pagination.mjs";
+import { customTestScope, customTestTitle } from "@/lib/tests/custom-test-title.mjs";
 
 // Extract Supabase user from Bearer token
 async function getUserFromRequest(request) {
@@ -2208,9 +2209,9 @@ async function handleCustomTestCreate(request) {
     count = 20,
   } = body || {};
 
-  if (!Array.isArray(unit_ids)) {
+  if (!Array.isArray(unit_ids) || unit_ids.some(id => typeof id !== "string" || !id.trim())) {
     return NextResponse.json(
-      { error: "unit_ids must be an array." },
+      { error: "unit_ids must be an array of unit IDs." },
       { status: 400 },
     );
   }
@@ -2261,13 +2262,29 @@ async function handleCustomTestCreate(request) {
     );
   }
 
+  // Resolve the selection before creating any records. Do not infer units
+  // from the sampled questions: a random sample may omit a selected unit.
+  const selectedUnitIds = [...new Set(unit_ids)];
+  let scope;
+  const { data: unitCatalogue, error: unitError } = selectedUnitIds.length
+    ? await fetchAllRows(() => admin.from("units").select("id, name, sort_order").order("sort_order").order("id"))
+    : { data: [], error: null };
+  if (unitError) {
+    return NextResponse.json({ error: "Unable to load selected units." }, { status: 500 });
+  }
+  try {
+    scope = customTestScope(selectedUnitIds, unitCatalogue || []);
+  } catch (error) {
+    return NextResponse.json({ error: error.message }, { status: 400 });
+  }
+
   // --------------------------------------------------------------------------
   // Build the matching question pool.
   // --------------------------------------------------------------------------
 
   const { data: pool, error: poolError } = await fetchAllRows(() => {
     let query = admin.from("questions").select("id").eq("status", "published");
-    if (unit_ids.length) query = query.in("unit_id", unit_ids);
+    if (selectedUnitIds.length) query = query.in("unit_id", selectedUnitIds);
     if (topic_ids.length) query = query.in("topic_id", topic_ids);
     if (difficulties.length && difficulties.length < 3) query = query.in("difficulty", difficulties);
     return query.order("id");
@@ -2316,7 +2333,7 @@ async function handleCustomTestCreate(request) {
         testKey,
 
       title:
-        `Custom test · ${chosen.length} Q`,
+        customTestTitle(scope, chosen.length),
 
       test_type:
         "custom",
