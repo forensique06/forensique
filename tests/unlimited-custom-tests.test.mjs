@@ -1,0 +1,191 @@
+import { test } from 'node:test'
+import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
+import vm from 'node:vm'
+import { fetchAllRows, requireRows, writeBatches, chooseRandomIds, assertCompleteTest } from '../lib/tests/pagination.mjs'
+import { loadTestContent, loadAttemptResponses, loadAnalyticsResponses } from '../lib/tests/load-test.mjs'
+import { createResponseSaver } from '../lib/tests/response-saver.mjs'
+
+const bank = Array.from({length: 3275}, (_, i) => ({
+  id: 'q'+String(i+1).padStart(4,'0'), status:'published',
+  unit_id: i < 1200 ? 'u1' : 'u2', topic_id: i < 600 ? 't1' : 't2',
+  difficulty: i % 2 ? 'easy' : 'hard',
+}))
+const user = {id:'test-user'}
+function mockDb(cap=137) {
+  const tables = {questions: [...bank, {id:'draft',status:'draft'}], tests: [], test_questions: [], test_attempts: [], attempt_responses: []}
+  let next=0
+  const calls = []
+  const failure = {}
+  const db = {
+    tables,calls,failure,auth: {getUser: async token => token==='valid' ? {data:{user}} : {error:{message:'bad token'}}},
+    from(table) {
+      let filters=[], sort=[], operation='read', values, ignoreDuplicates=false, selection='*'
+      let offset=0, end=Infinity, single=false
+      const run=()=> {
+        calls.push({table,operation,offset,end,selection})
+        if (failure[table]?.({operation,offset,values})) return {data:null,error:{message:'injected failure'}}
+        let rows=tables[table]
+        if (operation==='insert'||operation==='upsert') {
+          const batch=Array.isArray(values)?values:[values]
+          assert.ok(batch.length<=500)
+          const written=batch.map(v=>{
+            const match=rows.find(r=>r.attempt_id===v.attempt_id&&r.question_id===v.question_id)
+            if(operation==='upsert'&&ignoreDuplicates&&match)return match
+            const row={...v}
+            if(table==='tests'||table==='test_attempts')row.id=table+'-'+(++next)
+            rows.push(row);return row
+          })
+          return {data:single?written[0]:written,error:null}
+        }
+        let matching=rows.filter(row=>filters.every(f=>f(row)))
+        if(operation==='delete'){
+          tables[table]=rows.filter(row=>!matching.includes(row))
+          if(table==='tests')tables.test_questions=tables.test_questions.filter(r=>!matching.some(m=>m.id===r.test_id))
+          if(table==='test_attempts')tables.attempt_responses=tables.attempt_responses.filter(r=>!matching.some(m=>m.id===r.attempt_id))
+          return {data:null,error:null}
+        }
+        matching=matching.sort((a,b)=>{for(const k of sort){if(a[k]<b[k])return -1;if(a[k]>b[k])return 1}return 0})
+        if(single)return {data:matching[0]||null,error:null}
+        const data=matching.slice(offset,Math.min(end+1,offset+cap)).map(row=>{
+          if(table==='attempt_responses'&&selection.includes('test_attempts!inner')) return {...row,questions:bank.find(q=>q.id===row.question_id)}
+          if(table==='test_questions'&&selection.includes('questions(')){
+            const question={...bank.find(q=>q.id===row.question_id),
+              question_options:[{id:'b',sort_order:2},{id:'a',sort_order:1}],
+              question_statements:[],question_match_items:[],passages:null}
+            if(selection.includes('answers(*)'))Object.assign(question,{answers:{correct_option_id:'A'},units:{name:'Unit'},topics:null,subtopics:null})
+            return {...row,questions:question}
+          }
+          return row
+        })
+        return {data,error:null}
+      }
+      const builder={
+        select(str){selection=str;return this},eq(k,v){filters.push(r=>k.startsWith('test_attempts.') ? tables.test_attempts.find(a=>a.id===r.attempt_id)?.[k.split('.')[1]]===v : r[k]===v);return this},neq(k,v){filters.push(r=>k.startsWith('test_attempts.') ? tables.test_attempts.find(a=>a.id===r.attempt_id)?.[k.split('.')[1]]!==v : r[k]!==v);return this},in(k,v){filters.push(r=>v.includes(r[k]));return this},
+        order(k){sort.push(k);return this},range(a,b){offset=a;end=b;return this},
+        insert(v){operation='insert';values=v;return this},upsert(v,o){operation='upsert';values=v;ignoreDuplicates=o.ignoreDuplicates;return this},
+        delete(){operation='delete';return this},single(){single=true;return this},maybeSingle(){single=true;return this},
+        then(resolve,reject){return Promise.resolve().then(run).then(resolve,reject)}
+      };return builder
+    }
+  };return db
+}
+
+const source=readFileSync(new URL('../app/api/[[...path]]/route.js',import.meta.url),'utf8')
+function handlers(db, entitled=true){
+  const start=source.indexOf('async function handleCreateAttempt(')
+  const end=source.indexOf('// POST /api/billing/create-subscription',start)
+  const code=source.slice(start,end)
+  // Exercise the actual production handlers with an isolated in-memory PostgREST mock.
+  const context={getUserFromRequest:async req => req.headers.get('authorization')==='Bearer valid'?user:null,
+    getSupabaseAdmin:()=>db,getTestEntitlement:async()=>({allowed:entitled}),fetchAllRows,writeBatches,chooseRandomIds,
+    NextResponse:{json:(body,{status=200}={})=>({status,body})},Date,Math,Number}
+  vm.createContext(context)
+  return vm.runInContext(code+'\n;({handleCreateAttempt,handleCustomTestCreate})',context)
+}
+function req(body, token='valid'){return {headers:new Headers({authorization:'Bearer '+token}),json:async()=>body}}
+test('pagination reads every row despite a lower API cap, including final row', async()=>{
+  const db=mockDb(97)
+  const rows=await requireRows(()=>db.from('questions').select('id').eq('status','published').order('id'))
+  assert.equal(rows.length,3275);assert.equal(rows.at(-1).id,'q3275')
+  assert.equal(new Set(rows.map(q=>q.id)).size,3275)
+})
+test('Fisher-Yates can select the last question in the full bank; no duplicates',()=>{
+  const selection=chooseRandomIds(bank,1,()=>0)
+  assert.equal(selection[0],'q0002')
+  const pickLast=chooseRandomIds(bank,1,()=>0.999999)
+  // A scripted draw placing the last question in position 0.
+  let n=0
+  const tail=chooseRandomIds(bank,1,()=>n++===0?0:0.999999)
+  assert.equal(tail[0],'q3275')
+  assert.equal(new Set(chooseRandomIds(bank,5000)).size,3275);assert.equal(pickLast.length,1)
+})
+for (const n of [1,100,150,1001,3275,5000]) test('custom create, start, resume and review: request '+n,async()=>{
+  const db=mockDb(),{handleCustomTestCreate,handleCreateAttempt}=handlers(db)
+  const created=await handleCustomTestCreate(req({count:n}))
+  const expected=Math.min(n,3275)
+  assert.equal(created.status,200);assert.equal(created.body.total,expected)
+  const testId=created.body.test_uuid,t=db.tables.tests[0]
+  assert.equal(t.total_questions,expected);assert.equal(t.duration_minutes,Math.max(10,expected))
+  assert.equal(db.tables.test_questions.length,expected)
+  assert.equal(new Set(db.tables.test_questions.map(r=>r.question_id)).size,expected)
+  assert.equal(db.tables.test_questions.at(-1).sequence_number,expected)
+  assert.ok(!db.tables.test_questions.some(r=>r.question_id==='draft'))
+  if(expected===3275) assert.ok(db.tables.test_questions.some(r=>r.question_id==='q3275'))
+  const attempt=await handleCreateAttempt(req({test_id:testId}))
+  assert.equal(attempt.status,200);assert.equal(db.tables.attempt_responses.length,expected)
+  db.tables.attempt_responses[0].selected_option_id='A'
+  const attemptId=attempt.body.attempt_id
+  const resumed=await handleCreateAttempt(req({test_id:testId}))
+  assert.equal(resumed.body.resumed,true);assert.equal(resumed.body.attempt_id,attemptId)
+  assert.equal(db.tables.attempt_responses.length,expected);assert.equal(db.tables.attempt_responses[0].selected_option_id,'A')
+  const [content,responses]=await Promise.all([loadTestContent(db,testId,expected),loadAttemptResponses(db,attemptId)])
+  assert.equal(content.length,expected);assert.equal(responses.length,expected)
+  assert.equal(content.at(-1).sequence_number,expected);assert.equal(content[0].options[0].id,'a')
+  assert.ok(!('answer' in content[0]))
+  const review=await loadTestContent(db,testId,expected,true)
+  assert.equal(review.length,expected);assert.equal(review.at(-1).answer.correct_option_id,'A')
+})
+test('filters are applied to all pages, smaller pool clamps count, empty pool fails',async()=>{
+  const db=mockDb(),{handleCustomTestCreate}=handlers(db)
+  const r=await handleCustomTestCreate(req({count:2000,unit_ids:['u1'],topic_ids:['t1'],difficulties:['easy']}))
+  assert.equal(r.body.total,300)
+  assert.ok(db.tables.test_questions.every(r=>bank.find(q=>q.id===r.question_id).difficulty==='easy'))
+  assert.equal((await handleCustomTestCreate(req({count:10,unit_ids:['missing']}))).status,400)
+})
+test('invalid count and missing entitlement are rejected',async()=>{
+  const db=mockDb(),{handleCustomTestCreate}=handlers(db)
+  for(const count of [0,-1,2.5,Infinity,'bad'])assert.equal((await handleCustomTestCreate(req({count}))).status,400)
+  assert.equal((await handleCustomTestCreate(req({count:10},'invalid'))).status,401)
+  assert.equal((await handlers(db,false).handleCustomTestCreate(req({count:200}))).status,403)
+  assert.equal(db.tables.tests.length,0)
+})
+test('page failure does not create partial test; failed batch cleans up partial test',async()=>{
+  const db=mockDb(),{handleCustomTestCreate}=handlers(db)
+  db.failure.questions=({offset})=>offset>0
+  assert.equal((await handleCustomTestCreate(req({count:2000}))).status,500)
+  assert.equal(db.tables.tests.length,0)
+  delete db.failure.questions
+  db.failure.test_questions=({operation})=>operation==='insert'&&db.tables.test_questions.length>=500
+  assert.equal((await handleCustomTestCreate(req({count:2000}))).status,500)
+  assert.equal(db.tables.tests.length,0);assert.equal(db.tables.test_questions.length,0)
+})
+test('failed response batch rolls back the new attempt and can retry',async()=>{
+  const db=mockDb(),h=handlers(db)
+  const create=await h.handleCustomTestCreate(req({count:1200}))
+  db.failure.attempt_responses=({operation})=>operation==='insert'&&db.tables.attempt_responses.length>=500
+  assert.equal((await h.handleCreateAttempt(req({test_id:create.body.test_uuid}))).status,500)
+  assert.equal(db.tables.test_attempts.length,0);assert.equal(db.tables.attempt_responses.length,0)
+  delete db.failure.attempt_responses
+  assert.equal((await h.handleCreateAttempt(req({test_id:create.body.test_uuid}))).status,200)
+  assert.equal(db.tables.attempt_responses.length,1200)
+})
+test('incomplete question list fails closed instead of starting a truncated test',()=>{
+  assert.throws(()=>assertCompleteTest([{question_id:'x'}],2))
+  assert.throws(()=>assertCompleteTest([{question_id:'x'},{question_id:'x'}],2))
+})
+test('flush saves only pending answers, handles failed autosave and preserves latest selection',async()=>{
+  const writes=[];let fail=true
+  const saver=createResponseSaver(async(id,value)=>{
+    if(fail){fail=false;throw Error('network')}
+    writes.push([id,value])
+  },()=>{},60000)
+  saver.schedule('q1',{selected_option_id:'A'})
+  await assert.rejects(saver.flush(),/network/)
+  saver.schedule('q1',{selected_option_id:'B'})
+  for(let n=2;n<=3275;n++) saver.schedule('q'+n,{selected_option_id:'C'})
+  await saver.flush()
+  assert.equal(writes.length,3275)
+  assert.equal(writes.find(r=>r[0]==='q1')[1].selected_option_id,'B')
+  await saver.flush();assert.equal(writes.length,3275);saver.dispose()
+})
+
+test('analytics includes all submitted responses beyond the API cap, without active attempts',async()=>{
+  const db=mockDb(),h=handlers(db)
+  const created=await h.handleCustomTestCreate(req({count:3275}))
+  const started=await h.handleCreateAttempt(req({test_id:created.body.test_uuid}))
+  db.tables.test_attempts[0].status='submitted'
+  assert.equal((await loadAnalyticsResponses(db,user.id)).length,3275)
+  db.tables.test_attempts[0].status='in_progress'
+  assert.equal((await loadAnalyticsResponses(db,user.id)).length,0)
+})

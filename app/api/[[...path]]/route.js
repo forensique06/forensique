@@ -3,6 +3,7 @@ import crypto from "crypto";
 import Razorpay from "razorpay";
 import { getSupabaseAdmin } from "@/lib/supabase/admin";
 import { getTestEntitlement } from "@/lib/auth/entitlements";
+import { fetchAllRows, writeBatches, chooseRandomIds } from "@/lib/tests/pagination.mjs";
 
 // Extract Supabase user from Bearer token
 async function getUserFromRequest(request) {
@@ -1792,10 +1793,10 @@ async function handleCreateAttempt(request) {
     const {
       data: testQuestions,
       error: testQuestionsError,
-    } = await admin
+    } = await fetchAllRows(() => admin
       .from("test_questions")
       .select("question_id")
-      .eq("test_id", test_id);
+      .eq("test_id", test_id).order("question_id"));
 
     if (testQuestionsError) {
       return NextResponse.json(
@@ -1807,6 +1808,9 @@ async function handleCreateAttempt(request) {
       );
     }
 
+    if (!testQuestions?.length || testQuestions.length !== test.total_questions) {
+      return NextResponse.json({ error: "The test question list is incomplete." }, { status: 409 });
+    }
     if (testQuestions?.length) {
       const responseRows =
         testQuestions.map(
@@ -1821,10 +1825,10 @@ async function handleCreateAttempt(request) {
 
       const {
         error: responseInsertError,
-      } = await admin
+      } = await writeBatches(responseRows, (batch) => admin
         .from("attempt_responses")
         .upsert(
-          responseRows,
+          batch,
           {
             onConflict:
               "attempt_id,question_id",
@@ -1832,7 +1836,7 @@ async function handleCreateAttempt(request) {
             ignoreDuplicates:
               true,
           },
-        );
+        ));
 
       if (responseInsertError) {
         return NextResponse.json(
@@ -1897,10 +1901,10 @@ async function handleCreateAttempt(request) {
   const {
     data: testQuestions,
     error: testQuestionsError,
-  } = await admin
+  } = await fetchAllRows(() => admin
     .from("test_questions")
     .select("question_id")
-    .eq("test_id", test_id);
+    .eq("test_id", test_id).order("question_id"));
 
   if (testQuestionsError) {
     await admin
@@ -1918,7 +1922,7 @@ async function handleCreateAttempt(request) {
     );
   }
 
-  if (!testQuestions?.length) {
+  if (!testQuestions?.length || testQuestions.length !== test.total_questions) {
     await admin
       .from("test_attempts")
       .delete()
@@ -1928,7 +1932,7 @@ async function handleCreateAttempt(request) {
     return NextResponse.json(
       {
         error:
-          "This test has no questions.",
+          "The test question list is empty or incomplete.",
       },
       { status: 400 },
     );
@@ -1947,9 +1951,9 @@ async function handleCreateAttempt(request) {
 
   const {
     error: responseInsertError,
-  } = await admin
+  } = await writeBatches(responseRows, (batch) => admin
     .from("attempt_responses")
-    .insert(responseRows);
+    .insert(batch));
 
   if (responseInsertError) {
     await admin
@@ -2227,18 +2231,14 @@ async function handleCustomTestCreate(request) {
 
   const requestedCount = Number(count);
 
-  if (!Number.isFinite(requestedCount) || requestedCount < 1) {
+  if (!Number.isSafeInteger(requestedCount) || requestedCount < 1) {
     return NextResponse.json(
-      { error: "count must be at least 1." },
+      { error: "count must be a positive integer." },
       { status: 400 },
     );
   }
 
-  const requestedQuestionCount =
-    Math.min(
-      Math.floor(requestedCount),
-      100,
-    );
+  const requestedQuestionCount = requestedCount;
 
   // --------------------------------------------------------------------------
   // Custom tests require Test Series entitlement.
@@ -2265,43 +2265,13 @@ async function handleCustomTestCreate(request) {
   // Build the matching question pool.
   // --------------------------------------------------------------------------
 
-  let query =
-    admin
-      .from("questions")
-      .select("id")
-      .eq("status", "published");
-
-  if (unit_ids.length) {
-    query =
-      query.in(
-        "unit_id",
-        unit_ids,
-      );
-  }
-
-  if (topic_ids.length) {
-    query =
-      query.in(
-        "topic_id",
-        topic_ids,
-      );
-  }
-
-  if (
-    difficulties.length &&
-    difficulties.length < 3
-  ) {
-    query =
-      query.in(
-        "difficulty",
-        difficulties,
-      );
-  }
-
-  const {
-    data: pool,
-    error: poolError,
-  } = await query.limit(2000);
+  const { data: pool, error: poolError } = await fetchAllRows(() => {
+    let query = admin.from("questions").select("id").eq("status", "published");
+    if (unit_ids.length) query = query.in("unit_id", unit_ids);
+    if (topic_ids.length) query = query.in("topic_id", topic_ids);
+    if (difficulties.length && difficulties.length < 3) query = query.in("difficulty", difficulties);
+    return query.order("id");
+  });
 
   if (poolError) {
     return NextResponse.json(
@@ -2327,34 +2297,7 @@ async function handleCustomTestCreate(request) {
   // Randomize the question pool using Fisher-Yates.
   // --------------------------------------------------------------------------
 
-  const ids =
-    pool.map(
-      (row) => row.id,
-    );
-
-  for (
-    let i = ids.length - 1;
-    i > 0;
-    i--
-  ) {
-    const j =
-      Math.floor(
-        Math.random() *
-          (i + 1),
-      );
-
-    [ids[i], ids[j]] =
-      [ids[j], ids[i]];
-  }
-
-  const chosen =
-    ids.slice(
-      0,
-      Math.min(
-        requestedQuestionCount,
-        ids.length,
-      ),
-    );
+  const chosen = chooseRandomIds(pool, requestedQuestionCount);
 
   // --------------------------------------------------------------------------
   // Create the actual test.
@@ -2438,9 +2381,9 @@ async function handleCustomTestCreate(request) {
 
   const {
     error: testQuestionsError,
-  } = await admin
+  } = await writeBatches(testQuestionRows, (batch) => admin
     .from("test_questions")
-    .insert(testQuestionRows);
+    .insert(batch));
 
   if (testQuestionsError) {
     await admin

@@ -3,6 +3,8 @@
 import { useEffect, useMemo, useRef, useState, useCallback } from 'react'
 import { useParams, useRouter } from 'next/navigation'
 import { getSupabaseBrowser } from '@/lib/supabase/browser'
+import { loadTestContent, loadAttemptResponses } from '@/lib/tests/load-test.mjs'
+import { createResponseSaver } from '@/lib/tests/response-saver.mjs'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent } from '@/components/ui/card'
 import { Badge } from '@/components/ui/badge'
@@ -43,7 +45,19 @@ export default function AttemptPage() {
   const [showConfirm, setShowConfirm] = useState(false)
   const [saveError, setSaveError] = useState(null)
 
-  const saveTimers = useRef({})
+  const submittingRef = useRef(false)
+  const saverRef = useRef(null)
+  useEffect(() => {
+    const saver = createResponseSaver(async (questionId, resp) => {
+      const { error } = await supabase.from('attempt_responses').update({
+        selected_option_id: resp.selected_option_id, status: resp.status,
+        answered_at: resp.selected_option_id ? new Date().toISOString() : null,
+      }).eq('attempt_id', attemptId).eq('question_id', questionId)
+      if (error) throw error
+    }, (error) => setSaveError(error ? error.message : null))
+    saverRef.current = saver
+    return () => { saver.dispose(); saverRef.current = null }
+  }, [supabase, attemptId])
 
   useEffect(() => {
     ;(async () => {
@@ -59,32 +73,14 @@ export default function AttemptPage() {
 
         setAttempt(attemptRow); setTest(attemptRow.tests)
 
-        const { data: tqRows, error: tqErr } = await supabase
-          .from('test_questions')
-          .select('sequence_number, question_id, questions(id, question_code, content_format, question_text, passage_id, is_negative_framing, answer_status)')
-          .eq('test_id', attemptRow.test_id).order('sequence_number', { ascending: true })
-        if (tqErr) throw tqErr
-
-        const qIds = tqRows.map((r) => r.question_id)
-        const [{ data: opts }, { data: stmts }, { data: mitems }, { data: psgs }, { data: existingResp }] = await Promise.all([
-          supabase.from('question_options').select('*').in('question_id', qIds).order('sort_order'),
-          supabase.from('question_statements').select('*').in('question_id', qIds).order('sort_order'),
-          supabase.from('question_match_items').select('*').in('question_id', qIds).order('sort_order'),
-          supabase.from('passages').select('*'),
-          supabase.from('attempt_responses').select('*').eq('attempt_id', attemptId),
+        const [enriched, existingResp] = await Promise.all([
+          loadTestContent(supabase, attemptRow.test_id, attemptRow.tests.total_questions),
+          loadAttemptResponses(supabase, attemptId),
         ])
-
-        const optionsByQ = {}, stmtsByQ = {}, matchByQ = {}, passageById = {}
-        ;(opts || []).forEach((o) => (optionsByQ[o.question_id] ||= []).push(o))
-        ;(stmts || []).forEach((s) => (stmtsByQ[s.question_id] ||= []).push(s))
-        ;(mitems || []).forEach((m) => (matchByQ[m.question_id] ||= []).push(m))
-        ;(psgs || []).forEach((p) => passageById[p.id] = p)
-
-        const enriched = tqRows.map((r) => ({
-          ...r.questions, sequence_number: r.sequence_number,
-          options: optionsByQ[r.question_id] || [], statements: stmtsByQ[r.question_id] || [],
-          match_items: matchByQ[r.question_id] || [], passage: r.questions.passage_id ? passageById[r.questions.passage_id] : null,
-        }))
+        const responseIds = new Set(existingResp.map(r => r.question_id))
+        if (existingResp.length !== enriched.length || enriched.some(q => !responseIds.has(q.id))) {
+          throw new Error('The attempt is incomplete. Return to the dashboard and resume the test.')
+        }
         setQuestions(enriched)
 
         const respMap = {}
@@ -130,25 +126,10 @@ export default function AttemptPage() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [loading, attempt])
 
-  // PHASE-3 FIX: browser only UPDATEs existing pre-created rows. No upsert.
-  const scheduleSave = useCallback(async (questionId, resp) => {
-    if (saveTimers.current[questionId]) clearTimeout(saveTimers.current[questionId])
-    saveTimers.current[questionId] = setTimeout(async () => {
-      try {
-        const { error } = await supabase
-          .from('attempt_responses')
-          .update({
-            selected_option_id: resp.selected_option_id,
-            status: resp.status,
-            answered_at: resp.selected_option_id ? new Date().toISOString() : null,
-          })
-          .eq('attempt_id', attemptId)
-          .eq('question_id', questionId)
-        if (error) { console.error('autosave failed', error); setSaveError(error.message) }
-        else setSaveError(null)
-      } catch (e) { console.error('autosave failed', e); setSaveError(e.message) }
-    }, 400)
-  }, [attemptId, supabase])
+  // Only pending/failed writes are flushed; completed answers are not re-sent.
+  const scheduleSave = useCallback((questionId, resp) => {
+    saverRef.current?.schedule(questionId, resp)
+  }, [])
 
   function chooseOption(optionId) {
     const q = questions[current]
@@ -188,18 +169,11 @@ export default function AttemptPage() {
   function goTo(i) { setCurrent(i) }
 
   async function submit(auto = false) {
-    if (submitting) return
+    if (submittingRef.current) return
+    submittingRef.current = true
     setSubmitting(true)
     try {
-      // Flush pending timers: for each questionId with an outstanding timer, run the update NOW.
-      const pending = Object.entries(responses).filter(([qid]) => saveTimers.current[qid])
-      for (const [qid, r] of pending) {
-        clearTimeout(saveTimers.current[qid])
-        await supabase.from('attempt_responses').update({
-          selected_option_id: r.selected_option_id, status: r.status,
-          answered_at: r.selected_option_id ? new Date().toISOString() : null,
-        }).eq('attempt_id', attemptId).eq('question_id', qid)
-      }
+      await saverRef.current?.flush()
 
       // PHASE-3: scoring is a Postgres RPC now, not a Next.js API route.
       const { data, error } = await supabase.rpc('finalize_attempt', {
@@ -208,7 +182,7 @@ export default function AttemptPage() {
       if (error) throw error
       if (!data?.ok) throw new Error(data?.error || 'finalize_attempt failed')
       router.replace(`/results/${attemptId}`)
-    } catch (e) { alert('Submit failed: ' + (e.message || e)); setSubmitting(false) }
+    } catch (e) { alert('Submit failed: ' + (e.message || e)); submittingRef.current = false; setSubmitting(false) }
   }
 
   async function autoSubmit() { await submit(true) }
@@ -232,7 +206,7 @@ export default function AttemptPage() {
   const paletteContent = (
     <Card><CardContent className="pt-4">
       <div className="text-xs font-semibold uppercase text-muted-foreground mb-2">Question palette</div>
-      <div className="grid grid-cols-6 sm:grid-cols-8 lg:grid-cols-6 gap-1.5">
+      <div className="grid grid-cols-6 sm:grid-cols-8 lg:grid-cols-6 gap-1.5 max-h-[45vh] overflow-y-auto">
         {questions.map((qq, i) => {
           const status = responses[qq.id]?.status || NOT_VISITED
           const isCurrent = i === current
@@ -259,7 +233,7 @@ export default function AttemptPage() {
         <div className="container mx-auto px-3 py-2 flex items-center justify-between gap-2">
           <div className="min-w-0">
             <div className="font-semibold text-sm truncate">{test?.title}</div>
-            <div className="text-xs text-muted-foreground hidden sm:block">100 Q · 2 marks · no negative marking · {test?.duration_minutes} min</div>
+            <div className="text-xs text-muted-foreground hidden sm:block">{questions.length} Q · {test?.marks_per_question ?? 2} marks · {test?.negative_marking ? 'negative marking' : 'no negative marking'} · {test?.duration_minutes} min</div>
           </div>
           <div className="flex items-center gap-2">
             <div className={`flex items-center gap-2 font-mono text-base sm:text-lg font-bold px-3 py-2 rounded ${timeCritical ? 'bg-destructive text-destructive-foreground animate-pulse' : 'bg-primary text-primary-foreground'}`}>

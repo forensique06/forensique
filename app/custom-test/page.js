@@ -68,6 +68,7 @@ export default function CustomTestBuilderPage() {
   useEffect(() => {
     if (loading || !entitled) return
     setMatchLoading(true)
+    let cancelled = false
     const handle = setTimeout(async () => {
       let q = supabase.from('questions').select('id', { count: 'exact', head: true }).eq('status', 'published')
       if (selectedUnits.size > 0) q = q.in('unit_id', [...selectedUnits])
@@ -76,10 +77,12 @@ export default function CustomTestBuilderPage() {
         q = q.in('difficulty', [...selectedDifficulties])
       }
       const { count, error } = await q
-      if (!error) setMatchCount(count || 0)
+      if (cancelled) return
+      if (error) { setMatchCount(0); setError(error.message) }
+      else { setMatchCount(count || 0); setError(null) }
       setMatchLoading(false)
     }, 300)
-    return () => clearTimeout(handle)
+    return () => { cancelled = true; clearTimeout(handle) }
   }, [selectedUnits, selectedTopics, selectedDifficulties, loading, entitled, supabase])
 
   function toggle(set, setSet, id) {
@@ -145,7 +148,7 @@ export default function CustomTestBuilderPage() {
     )
   }
 
-  const canBuild = matchCount > 0 && count > 0 && !creating
+  const canBuild = !matchLoading && matchCount > 0 && Number.isSafeInteger(count) && count > 0 && !creating
 
   return (
     <div className="min-h-screen">
@@ -207,14 +210,16 @@ export default function CustomTestBuilderPage() {
             <Card>
               <CardHeader><CardTitle className="text-sm">How many questions?</CardTitle></CardHeader>
               <CardContent className="space-y-2">
-                <div className="flex gap-2">
+                <div className="flex flex-wrap gap-2">
                   {[10, 20, 30, 50, 100].map((n) => (
                     <Button key={n} variant={count === n ? 'default' : 'outline'} size="sm" onClick={() => setCount(n)}>{n}</Button>
                   ))}
+                  <Button variant={count === matchCount ? 'default' : 'outline'} size="sm" disabled={matchLoading || matchCount === 0} onClick={() => setCount(matchCount)}>All matching</Button>
                 </div>
                 <div>
                   <Label htmlFor="count" className="text-xs">Custom</Label>
-                  <Input id="count" type="number" min={1} max={200} value={count} onChange={(e) => setCount(parseInt(e.target.value) || 1)} className="max-w-[120px]"/>
+                  <Input id="count" type="number" min={1} max={matchCount || undefined} value={count} onChange={(e) => setCount(parseInt(e.target.value) || 1)} className="max-w-[150px]"/>
+                  <p className="text-xs text-muted-foreground mt-1">Maximum: {matchCount.toLocaleString()} matching questions.</p>
                 </div>
               </CardContent>
             </Card>

@@ -4,6 +4,8 @@ import { useEffect, useMemo, useState } from "react";
 import Link from "next/link";
 import { useParams, useRouter } from "next/navigation";
 import { getSupabaseBrowser } from "@/lib/supabase/browser";
+import { loadTestContent, loadAttemptResponses } from "@/lib/tests/load-test.mjs";
+import { requireRows } from "@/lib/tests/pagination.mjs";
 import SiteHeader from "@/components/site-header";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
@@ -29,6 +31,8 @@ export default function ResultsPage() {
   const [items, setItems] = useState([]); // enriched question + response + answer
   const [filter, setFilter] = useState("all"); // 'all' | 'incorrect' | 'unattempted' | 'correct'
   const [bookmarks, setBookmarks] = useState({});
+  const [page, setPage] = useState(0);
+  const pageSize = 50;
 
   useEffect(() => {
     (async () => {
@@ -56,102 +60,17 @@ export default function ResultsPage() {
         setAttempt(at);
         setTest(at.tests);
 
-        const { data: tqRows } = await supabase
-          .from("test_questions")
-          .select(
-            "sequence_number, question_id, questions(id, question_code, content_format, question_text, passage_id, is_negative_framing, answer_status, explanation, unit_id, topic_id, subtopic_id)",
-          )
-          .eq("test_id", at.test_id)
-          .order("sequence_number", { ascending: true });
-
-        const qIds = tqRows.map((r) => r.question_id);
-        const [
-          { data: opts },
-          { data: stmts },
-          { data: mitems },
-          { data: psgs },
-          { data: resp },
-          { data: answers },
-          { data: bms },
-          { data: units },
-          { data: topics },
-          { data: subtopics },
-        ] = await Promise.all([
-          supabase
-            .from("question_options")
-            .select("*")
-            .in("question_id", qIds)
-            .order("sort_order"),
-          supabase
-            .from("question_statements")
-            .select("*")
-            .in("question_id", qIds)
-            .order("sort_order"),
-          supabase
-            .from("question_match_items")
-            .select("*")
-            .in("question_id", qIds)
-            .order("sort_order"),
-          supabase.from("passages").select("*"),
-          supabase
-            .from("attempt_responses")
-            .select("*")
-            .eq("attempt_id", attemptId),
-          supabase.from("answers").select("*").in("question_id", qIds),
-          supabase
-            .from("bookmarks")
-            .select("question_id")
-            .eq("user_id", user.id)
-            .in("question_id", qIds),
-          supabase.from("units").select("id, name"),
-          supabase.from("topics").select("id, name"),
-          supabase.from("subtopics").select("id, name"),
+        const [questions, responses, bms] = await Promise.all([
+          loadTestContent(supabase, at.test_id, at.tests.total_questions, true),
+          loadAttemptResponses(supabase, attemptId),
+          requireRows(() => supabase.from("bookmarks").select("question_id").eq("user_id", user.id).order("question_id")),
         ]);
-
-        const optionsByQ = {};
-        (opts || []).forEach((o) => (optionsByQ[o.question_id] ||= []).push(o));
-        const stmtsByQ = {};
-        (stmts || []).forEach((s) => (stmtsByQ[s.question_id] ||= []).push(s));
-        const matchByQ = {};
-        (mitems || []).forEach((m) => (matchByQ[m.question_id] ||= []).push(m));
-        const psgById = {};
-        (psgs || []).forEach((p) => (psgById[p.id] = p));
-        const respByQ = {};
-        (resp || []).forEach((r) => (respByQ[r.question_id] = r));
-        const ansByQ = {};
-        (answers || []).forEach((a) => (ansByQ[a.question_id] = a));
-        const unitsById = {};
-        (units || []).forEach((u) => (unitsById[u.id] = u.name));
-        const topicsById = {};
-        (topics || []).forEach((t) => (topicsById[t.id] = t.name));
-        const subById = {};
-        (subtopics || []).forEach((s) => (subById[s.id] = s.name));
-
-        const bm = {};
-        (bms || []).forEach((b) => (bm[b.question_id] = true));
-        setBookmarks(bm);
-
-        const enriched = tqRows.map((r) => ({
-          seq: r.sequence_number,
-          ...r.questions,
-          options: optionsByQ[r.question_id] || [],
-          statements: stmtsByQ[r.question_id] || [],
-          match_items: matchByQ[r.question_id] || [],
-          passage: r.questions.passage_id
-            ? psgById[r.questions.passage_id]
-            : null,
-          response: respByQ[r.question_id] || null,
-          answer: ansByQ[r.question_id] || null,
-          unit_name: r.questions.unit_id
-            ? unitsById[r.questions.unit_id]
-            : null,
-          topic_name: r.questions.topic_id
-            ? topicsById[r.questions.topic_id]
-            : null,
-          subtopic_name: r.questions.subtopic_id
-            ? subById[r.questions.subtopic_id]
-            : null,
-        }));
+        const respByQ = new Map(responses.map(r => [r.question_id, r]));
+        if (responses.length !== questions.length || questions.some(q => !respByQ.has(q.id))) {
+          throw new Error("Some attempt responses are unavailable. Please try again.");
+        }
+        setBookmarks(Object.fromEntries(bms.map(b => [b.question_id, true])));
+        const enriched = questions.map(q => ({ ...q, response: respByQ.get(q.id) }));
         setItems(enriched);
         setLoading(false);
       } catch (e) {
@@ -310,7 +229,7 @@ export default function ResultsPage() {
               key={val}
               variant={filter === val ? "default" : "outline"}
               size="sm"
-              onClick={() => setFilter(val)}
+              onClick={() => { setFilter(val); setPage(0); }}
             >
               {lbl}
             </Button>
@@ -318,8 +237,15 @@ export default function ResultsPage() {
         </div>
 
         {/* Solution review */}
+        {filtered.length > pageSize && (
+          <div className="flex flex-wrap items-center justify-between gap-2 mb-4">
+            <Button variant="outline" size="sm" disabled={page === 0} onClick={() => setPage(p => p - 1)}>Previous</Button>
+            <span className="text-sm">Showing {page * pageSize + 1}–{Math.min((page + 1) * pageSize, filtered.length)} of {filtered.length}</span>
+            <Button variant="outline" size="sm" disabled={(page + 1) * pageSize >= filtered.length} onClick={() => setPage(p => p + 1)}>Next</Button>
+          </div>
+        )}
         <div className="space-y-4">
-          {filtered.map((q) => {
+          {filtered.slice(page * pageSize, (page + 1) * pageSize).map((q) => {
             const selected = q.response?.selected_option_id;
             const correct = q.answer?.correct_option_id;
             const isDropped = q.answer_status === "dropped";

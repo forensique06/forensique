@@ -1,0 +1,107 @@
+import base64,json,time,uuid,threading
+from http.server import ThreadingHTTPServer,BaseHTTPRequestHandler
+from urllib.parse import urlparse,parse_qs
+U='10000000-0000-0000-0000-000000000001'
+def b64(x):return base64.urlsafe_b64encode(json.dumps(x).encode()).decode().rstrip('=')
+TOKEN=b64({'alg':'HS256','typ':'JWT'})+'.'+b64({'sub':U,'role':'authenticated','aud':'authenticated','exp':int(time.time())+7200})+'.'+'c2ln'
+USER={'id':U,'aud':'authenticated','role':'authenticated','email':'fixture@example.invalid','app_metadata':{},'user_metadata':{},'created_at':'2025-01-01T00:00:00Z'}
+now=lambda:time.strftime('%Y-%m-%dT%H:%M:%SZ',time.gmtime())
+unit='40000000-0000-0000-0000-000000000001'
+Q=[{'id':str(uuid.UUID(int=i+100)),'question_code':f'Q{i}','question_text':f'Synthetic question {i}', 'status':'published','unit_id':unit,'content_format':'plain','is_negative_framing':False,'answer_status':'valid','passage_id':None,'difficulty':'medium','topic_id':None,'subtopic_id':None} for i in range(1,3276)]
+QMAP={q['id']:q for q in Q}
+DB={'profiles':[{'id':U,'role':'admin','full_name':'Fixture Admin'}],'subscriptions':[],'units':[{'id':unit,'name':'Unit 1','sort_order':1}],'topics':[],'subtopics':[],'questions':Q,'tests':[],'test_questions':[],'test_attempts':[],'attempt_responses':[],'bookmarks':[]}
+lock=threading.RLock()
+def match(r,args):
+ for k,vs in args.items():
+  if k in ('select','order','offset','limit','on_conflict'):continue
+  for v in vs:
+   value=r.get(k)
+   if k.startswith('test_attempts.'):
+    parent=next((a for a in DB['test_attempts'] if a['id']==r.get('attempt_id')), {})
+    value=parent.get(k.split('.')[1])
+   if v.startswith('eq.') and str(value).lower()!=v[3:].lower():return False
+   if v.startswith('neq.') and str(value).lower()==v[4:].lower():return False
+   if v.startswith('in.(') and str(r.get(k)) not in v[4:-1].split(','):return False
+ return True
+class Handler(BaseHTTPRequestHandler):
+ def log_message(self,*args):pass
+ def send(self,status=200,data=None,extra={}):
+  self.send_response(status);self.send_header('Access-Control-Allow-Origin','*');self.send_header('Access-Control-Allow-Methods','GET,HEAD,POST,PATCH,DELETE,OPTIONS')
+  self.send_header('Access-Control-Allow-Headers','*');self.send_header('Access-Control-Expose-Headers','Content-Range, Range-Unit')
+  self.send_header('Content-Type','application/json')
+  for k,v in extra.items():self.send_header(k,v)
+  body=b'' if data is None or self.command=='HEAD' else json.dumps(data).encode()
+  self.send_header('Content-Length',str(len(body)));self.end_headers()
+  if body:self.wfile.write(body)
+ def do_OPTIONS(self):self.send(204)
+ def do_GET(self):self.handle_req()
+ def do_HEAD(self):self.handle_req()
+ def do_POST(self):self.handle_req()
+ def do_PATCH(self):self.handle_req()
+ def do_DELETE(self):self.handle_req()
+ def handle_req(self):
+  try:
+   p=urlparse(self.path);args=parse_qs(p.query);method=self.command
+   length=int(self.headers.get('Content-Length','0'));payload=json.loads(self.rfile.read(length)) if length else None
+   if p.path=='/auth/v1/token':return self.send(data={'access_token':TOKEN,'token_type':'bearer','expires_in':7200,'refresh_token':'fixture-refresh','user':USER})
+   if p.path=='/auth/v1/user':return self.send(data=USER)
+   if p.path=='/auth/v1/logout':return self.send(204)
+   if p.path=='/rest/v1/rpc/finalize_attempt':
+    with lock:
+     a=next(a for a in DB['test_attempts'] if a['id']==payload['p_attempt_id'])
+     rows=[r for r in DB['attempt_responses'] if r['attempt_id']==a['id']]
+     for r in rows:r['is_correct']=None if not r.get('selected_option_id') else r['selected_option_id']=='A'
+     n=sum(r['is_correct'] is True for r in rows);bad=sum(r['is_correct'] is False for r in rows);skip=len(rows)-n-bad
+     a.update(status='submitted',score=n*2,correct_count=n,incorrect_count=bad,unattempted_count=skip,time_taken_seconds=10)
+    return self.send(data={'ok':True,'score':n*2,'correct':n,'incorrect':bad,'unattempted':skip})
+   if p.path=='/fixture/check':
+    return self.send(data={k:len(v) for k,v in DB.items()})
+   if not p.path.startswith('/rest/v1/'):return self.send(404,{'error':'unknown route'})
+   table=p.path.split('/')[-1]
+   with lock:
+    rows=DB.setdefault(table,[]);matched=[r for r in rows if match(r,args)]
+    if method in ('GET','HEAD'):
+     order=args.get('order',[''])[0]
+     for key in reversed([o.split('.')[0] for o in order.split(',') if o]):
+      matched.sort(key=lambda r:str(r.get(key,'')) if not isinstance(r.get(key),int) else r[key])
+     total=len(matched);offset=int(args.get('offset',[0])[0]);lim=int(args.get('limit',[137])[0])
+     if 'Range' in self.headers:
+      offset,finish=map(int,self.headers['Range'].split('-'));lim=finish-offset+1
+     matched=matched[offset:offset+min(137,lim)]
+     sel=args.get('select',['*'])[0];data=[]
+     for r in matched:
+      x=dict(r)
+      if table=='test_attempts' and 'tests(' in sel:x['tests']=next((t for t in DB['tests'] if t['id']==r['test_id']),None)
+      if table=='attempt_responses' and 'test_attempts!inner' in sel:x['questions']=QMAP[r['question_id']]
+      if table=='test_questions' and 'questions(' in sel:
+       q=dict(QMAP[r['question_id']]); q.update(question_options=[{'id':q['id']+'-a','option_id':'A','option_text':'Option A','sort_order':1},{'id':q['id']+'-b','option_id':'B','option_text':'Option B','sort_order':2}],question_statements=[],question_match_items=[],passages=None)
+       if 'answers(*)' in sel:q.update(answers={'question_id':q['id'],'correct_option_id':'A'},units={'name':'Unit 1'},topics=None,subtopics=None)
+       x['questions']=q
+      data.append(x)
+     cr=f'{offset}-{offset+len(data)-1}/{total}' if data else f'*/{total}'
+     if 'vnd.pgrst.object' in self.headers.get('Accept',''):
+      return self.send(data=data[0] if data else None,extra={'Content-Range':cr})
+     return self.send(data=data,extra={'Content-Range':cr})
+    if method=='POST':
+     batch=payload if isinstance(payload,list) else [payload]
+     added=[]
+     for r in batch:
+      r=dict(r)
+      if table in ('tests','test_attempts'):r['id']=str(uuid.uuid4())
+      if table=='test_attempts':r.setdefault('started_at',now())
+      if table=='attempt_responses':
+       if any(x['attempt_id']==r['attempt_id'] and x['question_id']==r['question_id'] for x in rows):continue
+       r.update(status='not_visited',selected_option_id=None,is_correct=None)
+      rows.append(r);added.append(r)
+     if 'return=representation' in self.headers.get('Prefer',''):
+      return self.send(201,added[0] if 'vnd.pgrst.object' in self.headers.get('Accept','') else added)
+     return self.send(201)
+    if method=='PATCH':
+     for r in matched:r.update(payload)
+     return self.send(204)
+    if method=='DELETE':
+     DB[table]=[r for r in rows if r not in matched];return self.send(204)
+  except Exception as e:
+   print(e,flush=True)
+   return self.send(500,{'message':str(e)})
+ThreadingHTTPServer(('127.0.0.1',54321),Handler).serve_forever()
