@@ -6,6 +6,7 @@ import { useRouter, useSearchParams } from "next/navigation";
 import { getSupabaseBrowser } from "@/lib/supabase/browser";
 import { fetchAllRows } from "@/lib/tests/pagination.mjs";
 import { isOwnCustomTest, splitDashboardTests } from "@/lib/tests/dashboard-tests.mjs";
+import { getCurrentSubscription } from "@/lib/subscriptions/presentation.mjs";
 import SiteHeader from "@/components/site-header";
 import SiteFooter from "@/components/site-footer";
 import { Button } from "@/components/ui/button";
@@ -23,9 +24,7 @@ import {
   PlayCircle,
   RotateCw,
   ClipboardCheck,
-  Upload,
   Sparkles,
-  IndianRupee,
   XCircle,
   CheckCircle2,
   Trash2,
@@ -151,24 +150,6 @@ function getAccuracy(correct, incorrect) {
   return Math.round((correct / attempted) * 100);
 }
 
-function getCurrentSubscription(subscriptions) {
-  const now = Date.now();
-
-  return (
-    (subscriptions || [])
-      .filter((sub) => {
-        if (sub.status !== "active") return false;
-        if (!sub.expires_at) return false;
-
-        return new Date(sub.expires_at).getTime() > now;
-      })
-      .sort(
-        (a, b) =>
-          new Date(b.expires_at).getTime() - new Date(a.expires_at).getTime(),
-      )[0] || null
-  );
-}
-
 function AttemptStat({ icon: Icon, value, label, className = "" }) {
   return (
     <div className={`flex items-center gap-2 ${className}`}>
@@ -257,9 +238,6 @@ function DashboardInner() {
   const [subscription, setSubscription] = useState(null);
 
   const [starting, setStarting] = useState(null);
-
-  const [cancelBusy, setCancelBusy] = useState(false);
-  const [cancelResult, setCancelResult] = useState(null);
 
   const [deleteTarget, setDeleteTarget] = useState(null);
   const [deleteBusy, setDeleteBusy] = useState(false);
@@ -442,62 +420,6 @@ function DashboardInner() {
     }
   }
 
-  async function cancelSubscription() {
-    if (!subscription?.razorpay_subscription_id) return;
-
-    if (
-      !window.confirm(
-        "Cancel your subscription at the end of the current billing cycle? You keep access until then.",
-      )
-    ) {
-      return;
-    }
-
-    setCancelBusy(true);
-    setCancelResult(null);
-
-    try {
-      const {
-        data: { session },
-      } = await supabase.auth.getSession();
-
-      const res = await fetch("/api/billing/cancel", {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          Authorization: `Bearer ${session.access_token}`,
-        },
-        body: JSON.stringify({
-          razorpay_subscription_id: subscription.razorpay_subscription_id,
-        }),
-      });
-
-      const j = await res.json();
-
-      if (!res.ok) {
-        throw new Error(j.error || "Cancel failed");
-      }
-
-      setCancelResult({ ok: true });
-
-      const { data: subs } = await supabase
-        .from("subscriptions")
-        .select("*, plans(name, price_paise, features, billing_type)")
-        .eq("user_id", user.id)
-        .in("status", ["active", "past_due"])
-        .order("created_at", { ascending: false });
-
-      setSubscription(getCurrentSubscription(subs));
-    } catch (e) {
-      setCancelResult({
-        ok: false,
-        error: e.message,
-      });
-    } finally {
-      setCancelBusy(false);
-    }
-  }
-
   if (loading) {
     return (
       <>
@@ -642,21 +564,15 @@ function DashboardInner() {
             </p>
           </div>
 
-          {profile?.role === "admin" && (
-            <Link href="/admin/import">
-              <Button variant="outline" size="sm" className="gap-2">
-                <Upload className="h-4 w-4" />
-                Admin
-              </Button>
-            </Link>
-          )}
+
         </div>
 
         {showUpgraded && (
           <Alert className="mb-6 border-emerald-500">
             <AlertDescription>
-              Payment received. Your Test Series subscription is being activated
-              — refresh in a few seconds if it doesn&apos;t show here yet.
+              Payment received. Your subscription is being activated.{" "}
+              <Link className="underline font-medium" href="/subscription">View subscription</Link>
+              {" "}for its latest status.
             </AlertDescription>
           </Alert>
         )}
@@ -677,114 +593,6 @@ function DashboardInner() {
             </AlertDescription>
           </Alert>
         )}
-
-        {/* SUBSCRIPTION CARD */}
-        <Card className="mb-6">
-          <CardHeader>
-            <CardTitle className="text-base flex items-center gap-2">
-              <IndianRupee className="h-4 w-4" />
-              Subscription
-            </CardTitle>
-          </CardHeader>
-
-          <CardContent>
-            {!subscription ? (
-              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-                <div>
-                  <div className="text-sm font-medium">Free tier</div>
-
-                  <p className="text-xs text-muted-foreground">
-                    Access to the free UGC NET FS June 2025 paper. Subscribe to
-                    unlock all previous-year papers, the custom test builder,
-                    and analytics.
-                  </p>
-                </div>
-
-                <Link href="/pricing">
-                  <Button size="sm">See plans</Button>
-                </Link>
-              </div>
-            ) : (
-              <div className="space-y-3">
-                <div className="flex flex-wrap justify-between items-start gap-3">
-                  <div>
-                    <div className="text-sm font-medium flex items-center gap-2">
-                      {subscription.plans?.name}
-
-                      {isSubActive ? (
-                        <Badge className="bg-emerald-600 text-white">
-                          <CheckCircle2 className="h-3 w-3 mr-1" />
-                          Active
-                        </Badge>
-                      ) : (
-                        <Badge variant="outline">{subscription.status}</Badge>
-                      )}
-                      {subscription.plans?.billing_type !== "one_time" &&
-                        subscription.cancel_at_period_end && (
-                          <Badge variant="outline">Cancels at cycle end</Badge>
-                        )}
-                    </div>
-                    <p className="text-xs text-muted-foreground mt-1">
-                      ₹
-                      {Math.round((subscription.plans?.price_paise ?? 0) / 100)}
-                      {subscription.plans?.billing_type === "one_time"
-                        ? " · 3-month access · Expires "
-                        : " /month · Renews / expires "}
-                      {new Date(subscription.expires_at).toLocaleDateString()}
-                    </p>
-                  </div>
-
-                  {isSubActive &&
-                    subscription.plans?.billing_type !== "one_time" &&
-                    subscription.razorpay_subscription_id &&
-                    !subscription.cancel_at_period_end && (
-                      <Button
-                        size="sm"
-                        variant="outline"
-                        onClick={cancelSubscription}
-                        disabled={cancelBusy}
-                        className="gap-1"
-                      >
-                        {cancelBusy ? (
-                          <Loader2 className="h-4 w-4 animate-spin" />
-                        ) : (
-                          <XCircle className="h-4 w-4" />
-                        )}
-                        Cancel subscription
-                      </Button>
-                    )}
-                </div>
-
-                {subscription.plans?.billing_type !== "one_time" &&
-                  subscription.cancel_at_period_end && (
-                    <Alert>
-                      <AlertDescription>
-                        Your subscription will end on{" "}
-                        {new Date(subscription.expires_at).toLocaleDateString()}
-                        . No further debits will occur. Resubscribe anytime from
-                        the pricing page.
-                      </AlertDescription>
-                    </Alert>
-                  )}
-
-                {cancelResult?.ok && (
-                  <Alert className="border-emerald-500">
-                    <AlertDescription>
-                      Cancellation scheduled. You keep access until{" "}
-                      {new Date(subscription.expires_at).toLocaleDateString()}.
-                    </AlertDescription>
-                  </Alert>
-                )}
-
-                {cancelResult?.ok === false && (
-                  <Alert variant="destructive">
-                    <AlertDescription>{cancelResult.error}</AlertDescription>
-                  </Alert>
-                )}
-              </div>
-            )}
-          </CardContent>
-        </Card>
 
         {/* CONTINUE WHERE YOU LEFT OFF */}
         {inProgress.length > 0 && (
