@@ -1,19 +1,18 @@
 'use client'
 
 import Link from 'next/link'
+import { usePathname } from 'next/navigation'
 import { useEffect, useState } from 'react'
 import { getSupabaseBrowser } from '@/lib/supabase/browser'
+import { useAccount } from '@/lib/subscriptions/use-account'
+import { accountInitials, isCurrentNav, subscriptionNav } from '@/lib/subscriptions/presentation.mjs'
 import { Button } from '@/components/ui/button'
-import { Sheet, SheetContent, SheetTrigger, SheetTitle } from '@/components/ui/sheet'
+import { Sheet, SheetContent, SheetTrigger, SheetTitle, SheetDescription } from '@/components/ui/sheet'
 import {
-  DropdownMenu,
-  DropdownMenuTrigger,
-  DropdownMenuContent,
-  DropdownMenuLabel,
-  DropdownMenuSeparator,
-  DropdownMenuItem,
+  DropdownMenu, DropdownMenuTrigger, DropdownMenuContent, DropdownMenuLabel,
+  DropdownMenuSeparator, DropdownMenuItem,
 } from '@/components/ui/dropdown-menu'
-import { LogOut, Menu, ChevronDown } from 'lucide-react'
+import { LogOut, Menu, ChevronDown, UserRound, ShieldCheck, CircleHelp, CreditCard } from 'lucide-react'
 
 const PUBLIC_LINKS = [
   { href: '/pricing', label: 'Pricing' },
@@ -21,283 +20,161 @@ const PUBLIC_LINKS = [
   { href: '/faq', label: 'FAQ' },
   { href: '/about', label: 'About' },
 ]
+const ACCOUNT_LINKS = [
+  { href: '/profile', label: 'My profile', icon: UserRound },
+  { href: '/subscription', label: 'My subscription', icon: CreditCard },
+  { href: '/contact', label: 'Help & support', icon: CircleHelp },
+]
+const LEARNING_LINKS = [
+  { href: '/dashboard', label: 'Dashboard' },
+  { href: '/custom-test', label: 'Custom test' },
+  { href: '/analytics', label: 'Analytics' },
+  { href: '/notes', label: 'Notes' },
+]
+
+function Avatar({ name, email }) {
+  return <span aria-hidden="true" className="grid h-8 w-8 shrink-0 place-items-center rounded-full bg-primary text-primary-foreground text-xs font-semibold">
+    {accountInitials(name, email)}
+  </span>
+}
 
 export default function SiteHeader() {
+  const pathname = usePathname() || '/'
   const supabase = getSupabaseBrowser()
-
-  const [email, setEmail] = useState(null)
-  const [fullName, setFullName] = useState(null)
-  const [role, setRole] = useState(null)
+  const account = useAccount()
+  const { user, profile, loading, subscriptionState, subscriptionLoading, subscriptionError } = account
+  const signedIn = !!user
+  const role = profile?.role
+  const email = user?.email || ''
+  const displayName = profile?.full_name?.trim() || 'Account'
   const [open, setOpen] = useState(false)
+  const [signingOut, setSigningOut] = useState(false)
+  const [signOutError, setSignOutError] = useState(false)
 
-  useEffect(() => {
-    let mounted = true
-
-    async function loadUser(user) {
-      if (!mounted) return
-
-      if (!user) {
-        setEmail(null)
-        setFullName(null)
-        setRole(null)
-        return
-      }
-
-      setEmail(user.email ?? null)
-
-      const { data: prof } = await supabase
-        .from('profiles')
-        .select('full_name, role')
-        .eq('id', user.id)
-        .maybeSingle()
-
-      if (!mounted) return
-
-      setFullName(prof?.full_name ?? null)
-      setRole(prof?.role ?? 'student')
-    }
-
-    supabase.auth.getUser().then(({ data }) => {
-      loadUser(data?.user ?? null)
-    })
-
-    const {
-      data: sub,
-    } = supabase.auth.onAuthStateChange((_event, session) => {
-      loadUser(session?.user ?? null)
-    })
-
-    return () => {
-      mounted = false
-      sub.subscription.unsubscribe()
-    }
-  }, [supabase])
+  useEffect(() => { setOpen(false) }, [pathname])
 
   async function signOut() {
-    await supabase.auth.signOut()
-    window.location.href = '/'
+    if (signingOut) return
+    setSigningOut(true)
+    setSignOutError(false)
+    try {
+      const { error } = await supabase.auth.signOut()
+      if (error) throw error
+      window.location.href = '/'
+    } catch {
+      setSignOutError(true)
+      setSigningOut(false)
+    }
   }
 
-  const authedLinks = [
-    { href: '/dashboard', label: 'Dashboard' },
-    { href: '/custom-test', label: 'Custom test' },
-    { href: '/analytics', label: 'Analytics' },
-    { href: '/notes', label: 'Notes' },
-    ...(role === 'admin'
-      ? [{ href: '/admin/import', label: 'Admin' }]
-      : []),
+  const subscription = subscriptionNav({ role, kind: subscriptionState.kind, loading: subscriptionLoading, error: subscriptionError })
+  const links = signedIn ? [...LEARNING_LINKS, { ...subscription, subscription: true }] : PUBLIC_LINKS
+  const accountLinks = [
+    ...ACCOUNT_LINKS.slice(0, 2),
+    ...(role === 'admin' ? [{ href: '/admin/import', label: 'Admin panel', icon: ShieldCheck }] : []),
+    ACCOUNT_LINKS[2],
   ]
+  const focus = 'focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2'
 
-  const displayName = fullName?.trim() || 'Account'
+  function navigationLink(item, mobile = false) {
+    const current = isCurrentNav(pathname, item.href)
+    const selected = current || (item.subscription && isCurrentNav(pathname, '/subscription'))
+    const style = item.prominent
+      ? 'bg-primary text-primary-foreground hover:bg-primary/90 rounded-md px-4 py-2 font-semibold shadow-sm ' + (selected ? 'ring-2 ring-primary ring-offset-2' : '')
+      : mobile
+        ? 'rounded-md px-3 py-2.5 ' + (selected ? 'bg-muted font-semibold text-foreground' : 'text-muted-foreground hover:bg-muted hover:text-foreground')
+        : 'relative h-14 flex items-center px-2.5 ' + (selected ? 'font-semibold text-foreground after:absolute after:inset-x-2.5 after:bottom-0 after:h-0.5 after:rounded-full after:bg-primary' : 'text-muted-foreground hover:text-foreground')
+    return <Link key={item.href} href={item.href} aria-current={current ? 'page' : undefined}
+      onClick={mobile ? () => setOpen(false) : undefined}
+      className={`whitespace-nowrap text-sm transition-colors motion-reduce:transition-none ${focus} ${style}`}>
+      {item.label}
+    </Link>
+  }
 
   return (
-    <header className="border-b border-border sticky top-0 z-30 bg-background/85 backdrop-blur">
-      <div className="container mx-auto flex h-14 items-center justify-between px-4">
-
-        {/* Brand */}
-        <Link
-          href={email ? '/dashboard' : '/'}
-          className="flex items-center min-w-0"
-          aria-label="Forensique home"
-        >
-          <img
-            src="/brand/logos.png"
-            alt="Forensique"
-            className="h-12 w-auto max-w-[150px] object-contain"
-          />
-
-          {/* <span className="hidden sm:inline ml-2 text-xs font-normal text-muted-foreground whitespace-nowrap">
-            · UGC NET FS Paper II
-          </span> */}
+    <header className="border-b border-border sticky top-0 z-30 bg-background/95 backdrop-blur">
+      <div className="container mx-auto flex h-16 items-center justify-between gap-3 px-4">
+        <Link href={signedIn ? '/dashboard' : '/'} className={`flex min-w-0 items-center rounded-sm ${focus}`} aria-label="Forensique home">
+          <img src="/brand/logos.png" alt="Forensique" className="h-14 w-auto max-w-[142px] object-contain" />
         </Link>
 
-        {/* Desktop nav */}
-        <nav className="hidden md:flex items-center gap-1 text-sm">
-          {email ? (
-            <>
-              {authedLinks.map((l) => (
-                <Link
-                  key={l.href}
-                  href={l.href}
-                  className="text-muted-foreground hover:text-foreground px-2"
-                >
-                  {l.label}
-                </Link>
-              ))}
-
-              {/* User menu */}
-              <DropdownMenu>
-                <DropdownMenuTrigger asChild>
-                  <Button
-                    variant="ghost"
-                    size="sm"
-                    className="ml-2 gap-1.5 font-normal"
-                  >
-                    <span className="max-w-[180px] truncate">
-                      {displayName}
-                    </span>
-                    <ChevronDown className="h-3.5 w-3.5" />
-                  </Button>
-                </DropdownMenuTrigger>
-
-                <DropdownMenuContent align="end" className="w-64">
-                  <DropdownMenuLabel className="font-normal">
-                    <div className="text-sm font-medium truncate">
-                      {displayName}
+        {/* Use the drawer at tablet widths; long names cannot push links off-screen. */}
+        {!loading && <nav aria-label="Main navigation" className="hidden lg:flex items-center gap-1 text-sm">
+          {links.map(item => navigationLink(item))}
+          {signedIn ? (
+            <DropdownMenu>
+              <DropdownMenuTrigger asChild>
+                <Button variant="ghost" size="sm" className="ml-3 h-10 gap-2 font-normal" aria-label="Account menu">
+                  <Avatar name={profile?.full_name} email={email} />
+                  <span className="max-w-[120px] truncate">{displayName}</span>
+                  <ChevronDown aria-hidden="true" className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
+                </Button>
+              </DropdownMenuTrigger>
+              <DropdownMenuContent align="end" className="w-64">
+                <DropdownMenuLabel className="font-normal">
+                  <div className="flex items-center gap-3">
+                    <Avatar name={profile?.full_name} email={email} />
+                    <div className="min-w-0">
+                      <div className="text-sm font-semibold truncate">{displayName}</div>
+                      <div className="text-xs text-muted-foreground mt-1 truncate">{email}</div>
+                      {role === 'admin' && <div className="text-xs text-muted-foreground mt-1">Administrator</div>}
                     </div>
-                    <div className="text-xs text-muted-foreground mt-1 truncate">
-                      {email}
-                    </div>
-                  </DropdownMenuLabel>
-
-                  <DropdownMenuSeparator />
-
-                  <DropdownMenuItem
-                    onClick={signOut}
-                    className="cursor-pointer"
-                  >
-                    <LogOut className="h-4 w-4" />
-                    Sign out
+                  </div>
+                </DropdownMenuLabel>
+                <DropdownMenuSeparator />
+                {accountLinks.map(({ href, label, icon: Icon }) =>
+                  <DropdownMenuItem key={href} asChild>
+                    <Link href={href} className="cursor-pointer"><Icon aria-hidden="true" className="h-4 w-4 text-muted-foreground" />{label}</Link>
                   </DropdownMenuItem>
-                </DropdownMenuContent>
-              </DropdownMenu>
-            </>
-          ) : (
-            <>
-              {PUBLIC_LINKS.map((l) => (
-                <Link
-                  key={l.href}
-                  href={l.href}
-                  className="text-muted-foreground hover:text-foreground px-2"
-                >
-                  {l.label}
-                </Link>
-              ))}
+                )}
+                <DropdownMenuSeparator />
+                <DropdownMenuItem onClick={signOut} disabled={signingOut} className="cursor-pointer text-destructive focus:text-destructive">
+                  <LogOut aria-hidden="true" className="h-4 w-4" />Sign out
+                </DropdownMenuItem>
+              </DropdownMenuContent>
+            </DropdownMenu>
+          ) : <>
+            <Button variant="ghost" size="sm" asChild><Link href="/auth">Sign in</Link></Button>
+            <Button size="sm" asChild><Link href="/auth?mode=signup">Get started</Link></Button>
+          </>}
+        </nav>}
 
-              <Link href="/auth">
-                <Button variant="ghost" size="sm">
-                  Sign in
-                </Button>
-              </Link>
-
-              <Link href="/auth?mode=signup">
-                <Button size="sm">
-                  Get started
-                </Button>
-              </Link>
-            </>
-          )}
-        </nav>
-
-        {/* Mobile */}
-        <div className="md:hidden flex items-center gap-2">
-          {!email && (
-            <Link href="/auth?mode=signup">
-              <Button size="sm">
-                Start
-              </Button>
-            </Link>
-          )}
-
+        {!loading && <div className="lg:hidden flex items-center gap-2">
+          {signedIn ? <Avatar name={profile?.full_name} email={email} /> : <Button size="sm" asChild><Link href="/auth?mode=signup">Start</Link></Button>}
           <Sheet open={open} onOpenChange={setOpen}>
-            <SheetTrigger asChild>
-              <Button
-                variant="ghost"
-                size="icon"
-                aria-label="Open menu"
-              >
-                <Menu className="h-5 w-5" />
-              </Button>
-            </SheetTrigger>
-
-            <SheetContent side="right" className="w-72">
-              <SheetTitle className="text-base">
-                Menu
-              </SheetTitle>
-
-              <nav className="flex flex-col gap-1 mt-6">
-                {(email ? authedLinks : PUBLIC_LINKS).map((l) => (
-                  <Link
-                    key={l.href}
-                    href={l.href}
-                    onClick={() => setOpen(false)}
-                    className="px-3 py-2 rounded hover:bg-muted text-sm"
-                  >
-                    {l.label}
-                  </Link>
-                ))}
-
-                {!email && (
-                  <>
-                    <div className="h-px bg-border my-2" />
-
-                    <Link
-                      href="/pricing"
-                      onClick={() => setOpen(false)}
-                      className="px-3 py-2 rounded hover:bg-muted text-sm"
-                    >
-                      Pricing
+            <SheetTrigger asChild><Button variant="ghost" size="icon" className="h-11 w-11" aria-label="Open menu"><Menu aria-hidden="true" className="h-5 w-5" /></Button></SheetTrigger>
+            <SheetContent side="right" className="w-[min(90vw,320px)] overflow-y-auto">
+              <SheetTitle>Menu</SheetTitle>
+              <SheetDescription className="sr-only">Forensique navigation and account links</SheetDescription>
+              <nav aria-label="Mobile navigation" className="flex flex-col gap-1 mt-6">
+                {links.map(item => navigationLink(item, true))}
+                {signedIn ? <>
+                  <div className="h-px bg-border my-4"/>
+                  <div className="flex items-center gap-3 px-3 pb-2">
+                    <Avatar name={profile?.full_name} email={email}/>
+                    <div className="min-w-0">
+                      <div className="text-sm font-semibold truncate">{displayName}</div>
+                      <div className="text-xs text-muted-foreground truncate">{email}</div>
+                      {role === 'admin' && <div className="text-xs text-muted-foreground">Administrator</div>}
+                    </div>
+                  </div>
+                  {accountLinks.map(({ href, label, icon: Icon }) => (
+                    <Link key={href} href={href} onClick={() => setOpen(false)} aria-current={isCurrentNav(pathname, href) ? 'page' : undefined}
+                      className={`flex min-h-11 items-center gap-3 rounded-md px-3 py-2 text-sm hover:bg-muted ${focus} ${isCurrentNav(pathname,href) ? 'bg-muted font-medium' : ''}`}>
+                      <Icon aria-hidden="true" className="h-4 w-4 text-muted-foreground"/>{label}
                     </Link>
-
-                    <Link
-                      href="/auth"
-                      onClick={() => setOpen(false)}
-                      className="px-3 py-2 rounded hover:bg-muted text-sm"
-                    >
-                      Sign in
-                    </Link>
-                  </>
-                )}
-
-                {email && (
-                  <>
-                    <div className="h-px bg-border my-2" />
-
-                    <DropdownMenu>
-                      <DropdownMenuTrigger asChild>
-                        <button
-                          type="button"
-                          className="w-full px-3 py-2 rounded hover:bg-muted text-sm text-left flex items-center justify-between gap-2"
-                        >
-                          <span className="truncate">
-                            {displayName}
-                          </span>
-                          <ChevronDown className="h-4 w-4 shrink-0 text-muted-foreground" />
-                        </button>
-                      </DropdownMenuTrigger>
-
-                      <DropdownMenuContent
-                        align="end"
-                        side="top"
-                        className="w-64"
-                      >
-                        <DropdownMenuLabel className="font-normal">
-                          <div className="text-sm font-medium truncate">
-                            {displayName}
-                          </div>
-                          <div className="text-xs text-muted-foreground mt-1 break-all">
-                            {email}
-                          </div>
-                        </DropdownMenuLabel>
-
-                        <DropdownMenuSeparator />
-
-                        <DropdownMenuItem
-                          onClick={signOut}
-                          className="cursor-pointer"
-                        >
-                          <LogOut className="h-4 w-4" />
-                          Sign out
-                        </DropdownMenuItem>
-                      </DropdownMenuContent>
-                    </DropdownMenu>
-                  </>
-                )}
+                  ))}
+                  <button type="button" onClick={signOut} disabled={signingOut} className={`flex min-h-11 items-center gap-3 rounded-md px-3 py-2 text-sm text-destructive hover:bg-muted ${focus}`}>
+                    <LogOut aria-hidden="true" className="h-4 w-4"/>Sign out
+                  </button>
+                </> : <><div className="h-px bg-border my-2"/><Link href="/auth" onClick={() => setOpen(false)} className={`px-3 py-2.5 text-sm rounded-md hover:bg-muted ${focus}`}>Sign in</Link></>}
               </nav>
             </SheetContent>
           </Sheet>
-        </div>
+        </div>}
+        {loading && <span role="status" className="sr-only">Loading navigation</span>}
       </div>
+      {signOutError && <p role="alert" className="px-4 pb-2 text-center text-sm text-destructive">Unable to sign out. Please try again.</p>}
     </header>
   )
 }

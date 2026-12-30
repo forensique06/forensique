@@ -12,6 +12,13 @@ unit10='40000000-0000-0000-0000-000000000010'
 Q=[{'id':str(uuid.UUID(int=i+100)),'question_code':f'Q{i}','question_text':f'Synthetic question {i}', 'status':'published','unit_id':[unit,unit2,unit10][i%3],'content_format':'plain','is_negative_framing':False,'answer_status':'valid','passage_id':None,'difficulty':'medium','topic_id':None,'subtopic_id':None} for i in range(1,3276)]
 QMAP={q['id']:q for q in Q}
 DB={'question_options':[{'id':q['id']+'-'+o.lower(),'question_id':q['id'],'option_id':o,'option_text':'Option '+o,'sort_order':i} for q in Q for i,o in enumerate(['A','B'],1)],'question_statements':[],'question_match_items':[],'passages':[],'answers':[{'question_id':q['id'],'correct_option_id':'A'} for q in Q],'profiles':[{'id':U,'role':'admin','full_name':'Fixture Admin'}],'subscriptions':[],'units':[{'id':unit,'name':'Unit 1','sort_order':1},{'id':unit2,'name':'Unit 2','sort_order':2},{'id':unit10,'name':'Unit 10','sort_order':10}],'topics':[],'subtopics':[],'questions':Q,'tests':[],'test_questions':[],'test_attempts':[],'attempt_responses':[],'bookmarks':[]}
+P=[
+ {'id':'fixture-test-series','name':'Test Series','price_paise':19900,'duration_days':30,'features':{'tests':True,'notes':False},'billing_type':'recurring','sort_order':1,'is_active':True,'is_purchasable':True},
+ {'id':'fixture-three-month','name':'Test Series - 3 Months','price_paise':49900,'duration_days':90,'features':{'tests':True,'notes':False},'billing_type':'one_time','sort_order':2,'is_active':True,'is_purchasable':True},
+ {'id':'fixture-notes','name':'Notes','price_paise':9900,'duration_days':30,'features':{'tests':False,'notes':True},'billing_type':'recurring','sort_order':3,'is_active':True,'is_purchasable':False},
+ {'id':'fixture-combined','name':'Combined','price_paise':24900,'duration_days':30,'features':{'tests':True,'notes':True},'billing_type':'recurring','sort_order':4,'is_active':True,'is_purchasable':False},
+]
+DB['plans']=P
 lock=threading.RLock()
 failures={}
 def match(r,args):
@@ -63,6 +70,26 @@ class Handler(BaseHTTPRequestHandler):
    if p.path=='/fixture/fail':
     failures.update(payload or {})
     return self.send(data=failures)
+   if p.path=='/fixture/account':
+    with lock:
+     role=payload.get('role','student');kind=payload.get('kind','free')
+     DB['profiles'][0].update(role=role,full_name='Fixture Administrator' if role=='admin' else 'Fixture Student')
+     def make_sub(kind,owner=U):
+      plan=P[1] if kind=='one_time' else P[2] if kind=='notes' else P[3] if kind=='combined' else P[0]
+      future=time.strftime('%Y-%m-%dT%H:%M:%SZ',time.gmtime(time.time()+86400*30))
+      expires='2000-01-01T00:00:00Z' if kind=='expired' else future
+      return {'id':str(uuid.uuid4()),'user_id':owner,'status':'expired' if kind=='expired' else 'past_due' if kind=='past_due' else 'created' if kind=='created' else 'cancelled' if kind=='cancelled' else 'active','created_at':now(),'started_at':now(),'expires_at':expires,'cancel_at_period_end':kind in ('scheduled','cancelled'),'razorpay_subscription_id':None if kind=='one_time' else 'fixture-subscription','plans':plan}
+     DB['subscriptions']=[make_sub('active','10000000-0000-0000-0000-000000000002')]
+     if kind!='free':DB['subscriptions'].append(make_sub(kind))
+     test_id='50000000-0000-0000-0000-000000000010'
+     if not any(t['id']==test_id for t in DB['tests']):
+      DB['tests'].append({'id':test_id,'title':'Fixture premium exam','status':'published','created_at':now(),'created_by':None,'is_user_generated':False,'test_type':'previous_year','is_premium':True,'total_questions':20,'duration_minutes':20})
+    return self.send(data={'ok':True})
+   if p.path=='/fixture/schedule-cancellation':
+    with lock:
+     for s in DB['subscriptions']:
+      if s['user_id']==U:s['cancel_at_period_end']=True
+    return self.send(data={'ok':True})
    if p.path=='/fixture/dashboard':
     with lock:
      for i,title,year,owner,is_custom in [(1,'Public 2025',2025,None,False),(2,'Public 2024',2024,None,False),(3,'Unit 1 · 20 Q',None,U,True),(4,'Other user custom',None,'10000000-0000-0000-0000-000000000002',True)]:
@@ -75,6 +102,8 @@ class Handler(BaseHTTPRequestHandler):
    with lock:
     rows=DB.setdefault(table,[]);matched=[r for r in rows if match(r,args)]
     if method in ('GET','HEAD'):
+     if table=='subscriptions' and failures.get('subscription'):
+      return self.send(500,{'message':'fixture subscription read failed'})
      order=args.get('order',[''])[0]
      for key in reversed([o.split('.')[0] for o in order.split(',') if o]):
       matched.sort(key=lambda r:str(r.get(key,'')) if not isinstance(r.get(key),int) else r[key])
