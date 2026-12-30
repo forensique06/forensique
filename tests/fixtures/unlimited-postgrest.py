@@ -11,7 +11,7 @@ unit2='40000000-0000-0000-0000-000000000002'
 unit10='40000000-0000-0000-0000-000000000010'
 Q=[{'id':str(uuid.UUID(int=i+100)),'question_code':f'Q{i}','question_text':f'Synthetic question {i}', 'status':'published','unit_id':[unit,unit2,unit10][i%3],'content_format':'plain','is_negative_framing':False,'answer_status':'valid','passage_id':None,'difficulty':'medium','topic_id':None,'subtopic_id':None} for i in range(1,3276)]
 QMAP={q['id']:q for q in Q}
-DB={'question_options':[{'id':q['id']+'-'+o.lower(),'question_id':q['id'],'option_id':o,'option_text':'Option '+o,'sort_order':i} for q in Q for i,o in enumerate(['A','B'],1)],'question_statements':[],'question_match_items':[],'passages':[],'answers':[{'question_id':q['id'],'correct_option_id':'A'} for q in Q],'profiles':[{'id':U,'role':'admin','full_name':'Fixture Admin'}],'subscriptions':[],'units':[{'id':unit,'name':'Unit 1','sort_order':1},{'id':unit2,'name':'Unit 2','sort_order':2},{'id':unit10,'name':'Unit 10','sort_order':10}],'topics':[],'subtopics':[],'questions':Q,'tests':[],'test_questions':[],'test_attempts':[],'attempt_responses':[],'bookmarks':[]}
+DB={'question_options':[{'id':q['id']+'-'+o.lower(),'question_id':q['id'],'option_id':o,'option_text':'Option '+o,'sort_order':i} for q in Q for i,o in enumerate(['A','B'],1)],'question_statements':[],'question_match_items':[],'passages':[],'exams':[],'answers':[{'question_id':q['id'],'correct_option_id':'A'} for q in Q],'profiles':[{'id':U,'role':'admin','full_name':'Fixture Admin'}],'subscriptions':[],'units':[{'id':unit,'name':'Unit 1','sort_order':1},{'id':unit2,'name':'Unit 2','sort_order':2},{'id':unit10,'name':'Unit 10','sort_order':10}],'topics':[],'subtopics':[],'questions':Q,'tests':[],'test_questions':[],'test_attempts':[],'attempt_responses':[],'bookmarks':[]}
 P=[
  {'id':'fixture-test-series','name':'Test Series','price_paise':19900,'duration_days':30,'features':{'tests':True,'notes':False},'billing_type':'recurring','sort_order':1,'is_active':True,'is_purchasable':True},
  {'id':'fixture-three-month','name':'Test Series - 3 Months','price_paise':49900,'duration_days':90,'features':{'tests':True,'notes':False},'billing_type':'one_time','sort_order':2,'is_active':True,'is_purchasable':True},
@@ -34,6 +34,7 @@ def match(r,args):
     parent=next((a for a in DB['test_attempts'] if a['id']==r.get('attempt_id')), {})
     value=parent.get(k.split('.')[1])
    if v=='not.is.null' and value is None:return False
+   if v=='is.null' and value is not None:return False
    if v.startswith('eq.') and str(value).lower()!=v[3:].lower():return False
    if v.startswith('neq.') and str(value).lower()==v[4:].lower():return False
    if v.startswith('in.(') and str(r.get(k)) not in v[4:-1].split(','):return False
@@ -65,7 +66,8 @@ class Handler(BaseHTTPRequestHandler):
     with lock:
      a=next(a for a in DB['test_attempts'] if a['id']==payload['p_attempt_id'])
      rows=[r for r in DB['attempt_responses'] if r['attempt_id']==a['id']]
-     for r in rows:r['is_correct']=None if not r.get('selected_option_id') else r['selected_option_id']=='A'
+     answer_map={r['question_id']:r['correct_option_id'] for r in DB['answers']}
+     for r in rows:r['is_correct']=None if not r.get('selected_option_id') else r['selected_option_id']==answer_map.get(r['question_id'])
      n=sum(r['is_correct'] is True for r in rows);bad=sum(r['is_correct'] is False for r in rows);skip=len(rows)-n-bad
      a.update(status='auto_submitted' if payload.get('p_auto') else 'submitted',score=n*2,correct_count=n,incorrect_count=bad,unattempted_count=skip,time_taken_seconds=10)
     return self.send(data={'ok':True,'score':n*2,'correct':n,'incorrect':bad,'unattempted':skip})
@@ -161,9 +163,18 @@ class Handler(BaseHTTPRequestHandler):
      added=[]
      for r in batch:
       r=dict(r)
-      if table in ('tests','test_attempts'):r['id']=str(uuid.uuid4())
-      if table=='tests':r.setdefault('created_at',now())
+      conflict=args.get('on_conflict',[''])[0].split(',')
+      if conflict!=[''] and 'resolution=merge-duplicates' in self.headers.get('Prefer',''):
+       existing=next((x for x in rows if all(x.get(k)==r.get(k) for k in conflict)),None)
+       if existing is not None:
+        existing.update(r);added.append(existing)
+        if table=='questions':QMAP[existing['id']]=existing
+        continue
+      if table in ('tests','test_attempts','exams','questions','question_options'):r.setdefault('id',str(uuid.uuid4()))
+      if table=='tests':
+       r.setdefault('created_at',now());r.setdefault('created_by',None);r.setdefault('is_user_generated',False)
       if table=='test_attempts':r.setdefault('started_at',now())
+      if table=='questions':QMAP[r['id']]=r
       if table=='attempt_responses':
        if any(x['attempt_id']==r['attempt_id'] and x['question_id']==r['question_id'] for x in rows):continue
        r.update(status='not_visited',selected_option_id=None,is_correct=None)

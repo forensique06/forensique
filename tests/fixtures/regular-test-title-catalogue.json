@@ -1,0 +1,306 @@
+[
+  {
+    "test_id": "UGC_NET_FS_2004_12",
+    "title": "UGC NET December 2004 — Paper-II",
+    "session": "December",
+    "year": 2004,
+    "paper": "Paper-II",
+    "expected": "December 2004 — Paper II"
+  },
+  {
+    "test_id": "UGC_NET_FS_2005_06_II",
+    "title": "UGC NET June 2005 — Paper-II",
+    "session": "June",
+    "year": 2005,
+    "paper": "Paper-II",
+    "expected": "June 2005 — Paper II"
+  },
+  {
+    "test_id": "UGC_NET_FS_2005_12_II",
+    "title": "UGC NET December 2005 — Paper-II",
+    "session": "December",
+    "year": 2005,
+    "paper": "Paper-II",
+    "expected": "December 2005 — Paper II"
+  },
+  {
+    "test_id": "UGC_NET_FS_2006_06_II",
+    "title": "UGC NET June 2006 — Paper-II",
+    "session": "June",
+    "year": 2006,
+    "paper": "Paper-II",
+    "expected": "June 2006 — Paper II"
+  },
+  {
+    "test_id": "UGC_NET_FS_2006_12_II",
+    "title": "UGC NET December 2006 — Paper-II",
+    "session": "December",
+    "year": 2006,
+    "paper": "Paper-II",
+    "expected": "December 2006 — Paper II"
+  },
+  {
+    "test_id": "UGC_NET_FS_2007_DEC",
+    "title": "UGC NET Forensic Science December 2007 — Paper-II",
+    "session": "December",
+    "year": 2007,
+    "paper": "Paper-II",
+    "expected": "December 2007 — Paper II"
+  },
+  {
+    "test_id": "UGC_NET_FS_2007_JUN",
+    "title": "UGC NET Forensic Science June 2007 — Paper-II",
+    "session": "June",
+    "year": 2007,
+    "paper": "Paper-II",
+    "expected": "June 2007 — Paper II"
+  },
+  {
+    "test_id": "UGC_NET_FS_2008_DEC",
+    "title": "UGC NET Forensic Science December 2008 — Paper-II",
+    "session": "December",
+    "year": 2008,
+    "paper": "Paper-II",
+    "expected": "December 2008 — Paper II"
+  },
+  {
+    "test_id": "UGC_NET_FS_2008_JUN",
+    "title": "UGC NET Forensic Science June 2008 — Paper-II",
+    "session": "June",
+    "year": 2008,
+    "paper": "Paper-II",
+    "expected": "June 2008 — Paper II"
+  },
+  {
+    "test_id": "UGC_NET_FS_2009_06",
+    "title": "UGC NET June 2009 — Paper-II",
+    "session": "June",
+    "year": 2009,
+    "paper": "Paper-II",
+    "expected": "June 2009 — Paper II"
+  },
+  {
+    "test_id": "UGC_NET_FS_2009_12",
+    "title": "UGC NET December 2009 — Paper-II",
+    "session": "December",
+    "year": 2009,
+    "paper": "Paper-II",
+    "expected": "December 2009 — Paper II"
+  },
+  {
+    "test_id": "UGC_NET_FS_2010_12",
+    "title": "UGC NET December 2010 — Paper-II",
+    "session": "December",
+    "year": 2010,
+    "paper": "Paper-II",
+    "expected": "December 2010 — Paper II"
+  },
+  {
+    "test_id": "UGC_NET_FS_2010_JUN",
+    "title": "UGC NET June 2010 — Paper-II",
+    "session": "June",
+    "year": 2010,
+    "paper": "Paper-II",
+    "expected": "June 2010 — Paper II"
+  },
+  {
+    "test_id": "UGC_NET_FS_2011_06",
+    "title": "UGC NET June 2011 — Paper-II",
+    "session": "June",
+    "year": 2011,
+    "paper": "Paper-II",
+    "expected": "June 2011 — Paper II"
+  },
+  {
+    "test_id": "UGC_NET_FS_2011_DEC_02",
+    "title": "UGC NET December 2011 — Paper-II",
+    "session": "December",
+    "year": 2011,
+    "paper": "Paper-II",
+    "expected": "December 2011 — Paper II"
+  },
+  {
+    "test_id": "UGC_NET_FS_2012_06",
+    "title": "UGC NET June 2012 — Paper-II & Paper-III",
+    "session": "June",
+    "year": 2012,
+    "paper": "Paper-II & Paper-III",
+    "expected": "June 2012 — Papers II & III"
+  },
+  {
+    "test_id": "UGC_NET_FS_2012_12",
+    "title": "UGC NET December 2012 — Paper-II & Paper-III",
+    "session": "December",
+    "year": 2012,
+    "paper": "Paper-II & Paper-III",
+    "expected": "December 2012 — Papers II & III"
+  },
+  {
+    "test_id": "UGC_NET_FS_2013_06",
+    "title": "UGC NET June 2013 — Paper-II & Paper-III",
+    "session": "June",
+    "year": 2013,
+    "paper": "Paper-II & Paper-III",
+    "expected": "June 2013 — Papers II & III"
+  },
+  {
+    "test_id": "UGC_NET_FS_2013_09",
+    "title": "UGC NET September 2013 — Paper-II & Paper-III",
+    "session": "September",
+    "year": 2013,
+    "paper": "Paper-II & Paper-III",
+    "expected": "September 2013 — Papers II & III"
+  },
+  {
+    "test_id": "UGC_NET_FS_2013_12",
+    "title": "UGC NET December 2013 — Paper-II & Paper-III",
+    "session": "December",
+    "year": 2013,
+    "paper": "Paper-II & Paper-III",
+    "expected": "December 2013 — Papers II & III"
+  },
+  {
+    "test_id": "UGC_NET_FS_2014_06",
+    "title": "UGC NET June 2014 — Paper-II & Paper-III",
+    "session": "June",
+    "year": 2014,
+    "paper": "Paper-II & Paper-III",
+    "expected": "June 2014 — Papers II & III"
+  },
+  {
+    "test_id": "UGC_NET_FS_2014_12",
+    "title": "UGC NET December 2014 — Paper-II & Paper-III",
+    "session": "December",
+    "year": 2014,
+    "paper": "Paper-II & Paper-III",
+    "expected": "December 2014 — Papers II & III"
+  },
+  {
+    "test_id": "UGC_NET_FS_2015_06",
+    "title": "UGC NET June 2015 — Paper-II & Paper-III",
+    "session": "June",
+    "year": 2015,
+    "paper": "Paper-II & Paper-III",
+    "expected": "June 2015 — Papers II & III"
+  },
+  {
+    "test_id": "UGC_NET_FS_2015_DEC",
+    "title": "UGC NET December 2015 — Paper II & Paper III",
+    "session": "DEC",
+    "year": 2015,
+    "paper": "Paper II & Paper III",
+    "expected": "December 2015 — Papers II & III"
+  },
+  {
+    "test_id": "UGC_NET_FS_2016_07",
+    "title": "UGC NET July 2016 — Paper-II & Paper-III Combined",
+    "session": "July",
+    "year": 2016,
+    "paper": "Paper-II & Paper-III Combined",
+    "expected": "July 2016 — Papers II & III"
+  },
+  {
+    "test_id": "UGC_NET_FS_2017_01",
+    "title": "UGC NET January 2017 — Paper-II & Paper-III Combined",
+    "session": "January",
+    "year": 2017,
+    "paper": "Paper-II & Paper-III Combined",
+    "expected": "January 2017 — Papers II & III"
+  },
+  {
+    "test_id": "UGC_NET_FS_2017_11",
+    "title": "UGC NET November 2017 — Paper-II & Paper-III",
+    "session": "November",
+    "year": 2017,
+    "paper": "Paper-II & Paper-III",
+    "expected": "November 2017 — Papers II & III"
+  },
+  {
+    "test_id": "UGC_NET_FS_2018_07",
+    "title": "UGC NET July 2018 — Paper-II",
+    "session": "July",
+    "year": 2018,
+    "paper": "Paper-II",
+    "expected": "July 2018 — Paper II"
+  },
+  {
+    "test_id": "UGC_NET_FS_2019_06",
+    "title": "UGC NET June 2019 — Paper-II",
+    "session": "June",
+    "year": 2019,
+    "paper": "Paper-II",
+    "expected": "June 2019 — Paper II"
+  },
+  {
+    "test_id": "UGC_NET_FS_2019_12",
+    "title": "UGC NET December 2019 — Paper-II",
+    "session": "December",
+    "year": 2019,
+    "paper": "Paper-II",
+    "expected": "December 2019 — Paper II"
+  },
+  {
+    "test_id": "UGC_NET_FS_2020_06",
+    "title": "UGC NET June 2020 — Paper-II",
+    "session": "June",
+    "year": 2020,
+    "paper": "Paper-II",
+    "expected": "June 2020 — Paper II"
+  },
+  {
+    "test_id": "UGC_NET_FS_2021_06",
+    "title": "UGC NET June 2021 — Paper-II",
+    "session": "June",
+    "year": 2021,
+    "paper": "Paper-II",
+    "expected": "June 2021 — Paper II"
+  },
+  {
+    "test_id": "UGC_NET_FS_2022_06",
+    "title": "UGC NET June 2022 — Paper-II",
+    "session": "June",
+    "year": 2022,
+    "paper": "Paper-II",
+    "expected": "June 2022 — Paper II"
+  },
+  {
+    "test_id": "UGC_NET_FS_2023_02",
+    "title": "UGC NET February 2023 — Paper-II",
+    "session": "February",
+    "year": 2023,
+    "paper": "Paper-II",
+    "expected": "February 2023 — Paper II"
+  },
+  {
+    "test_id": "UGC_NET_FS_2023_12",
+    "title": "UGC NET December 2023 — Paper-II",
+    "session": "December",
+    "year": 2023,
+    "paper": "Paper-II",
+    "expected": "December 2023 — Paper II"
+  },
+  {
+    "test_id": "UGC_NET_FS_2024_08",
+    "title": "UGC NET August 2024 — Paper-II",
+    "session": "August",
+    "year": 2024,
+    "paper": "Paper-II",
+    "expected": "August 2024 — Paper II"
+  },
+  {
+    "test_id": "UGC_NET_FS_2025_01",
+    "title": "UGC NET January 2025 — Paper-II",
+    "session": "January",
+    "year": 2025,
+    "paper": "Paper-II",
+    "expected": "January 2025 — Paper II"
+  },
+  {
+    "test_id": "UGC_NET_FS_2025_06",
+    "title": "UGC NET June 2025 — Paper-II",
+    "session": "June",
+    "year": 2025,
+    "paper": "Paper-II",
+    "expected": "June 2025 — Paper II"
+  }
+]

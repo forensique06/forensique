@@ -5,6 +5,7 @@ import { getSupabaseAdmin } from "@/lib/supabase/admin";
 import { getTestEntitlement } from "@/lib/auth/entitlements";
 import { fetchAllRows, writeBatches, chooseRandomIds } from "@/lib/tests/pagination.mjs";
 import { customTestScope, customTestTitle } from "@/lib/tests/custom-test-title.mjs";
+import { importedTestTitle } from "@/lib/tests/regular-test-title.mjs";
 
 // Extract Supabase user from Bearer token
 async function getUserFromRequest(request) {
@@ -386,6 +387,14 @@ async function handleImport(request) {
       },
       { status: 400 },
     );
+  }
+
+  // Validate the standard title before any database write (including exams).
+  let testTitle;
+  try {
+    testTitle = importedTestTitle(payload);
+  } catch (error) {
+    return NextResponse.json({ error: error.message }, { status: 400 });
   }
 
   // --------------------------------------------------------------------------
@@ -997,12 +1006,6 @@ async function handleImport(request) {
 
   const isSampleFreeTrial =
     payload.test_id === "UGC_NET_FS_2025_06";
-
-  const testTitle =
-    `${payload.exam_name || "Test"}` +
-    `${payload.session ? " " + payload.session : ""}` +
-    `${payload.year ? " " + payload.year : ""}` +
-    ` — ${payload.paper || "Paper II"}`;
 
   const { data: existingTest, error: testLookupError } = await admin
     .from("tests")
