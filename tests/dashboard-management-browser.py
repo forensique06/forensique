@@ -1,0 +1,95 @@
+from playwright.sync_api import sync_playwright, expect
+import json, urllib.request, os, uuid
+BASE='http://127.0.0.1:3000'
+def fixture(path):
+ return json.load(urllib.request.urlopen('http://127.0.0.1:54321/fixture/'+path))
+def metric(page,label,value):
+ expect(page.locator('[aria-label="'+label+'"]')).to_contain_text(value,timeout=30000)
+with sync_playwright() as p:
+ browser=p.chromium.launch(executable_path=os.environ.get('CHROMIUM_EXECUTABLE') or None,headless=True,args=['--no-sandbox','--disable-dev-shm-usage'])
+ page=browser.new_page(viewport={'width':1440,'height':900})
+ errors=[]
+ page.on('pageerror',lambda e:errors.append(str(e)))
+ fixture('dashboard-management')
+ baseline=fixture('check')
+ page.goto(BASE+'/auth')
+ page.locator('#email').fill('fixture@example.invalid')
+ page.locator('#password').fill('local-only-password')
+ page.locator('form').get_by_role('button',name='Sign in',exact=True).click()
+ page.wait_for_url('**/dashboard',timeout=20000)
+ metric(page,'Tests completed','22')
+ metric(page,'Questions attempted','44')
+ metric(page,'Overall accuracy','50%')
+ metric(page,'Units covered','3 / 3')
+ expect(page.get_by_text('1 / 3 answered · 2 remaining',exact=True)).to_be_visible()
+ expect(page.get_by_role('progressbar',name='Questions answered')).to_have_attribute('aria-valuenow','33')
+ available=page.get_by_role('region',name='Available tests')
+ custom=page.get_by_role('region',name='My custom tests')
+ recent=page.get_by_role('region',name='Recent attempts')
+ expect(available.get_by_role('button',name='Start attempt')).to_have_count(6)
+ available.get_by_role('button',name='View all 12 available tests').click()
+ expect(available.get_by_role('button',name='Start attempt')).to_have_count(12)
+ available.get_by_label('Exam year').select_option('2025')
+ available.get_by_label('Exam session').select_option('1')
+ available.get_by_label('Test access').select_option('free')
+ expect(available.get_by_text('UGC NET January 2025',exact=True)).to_be_visible()
+ expect(available.get_by_role('button',name='Start attempt')).to_have_count(1)
+ available.get_by_label('Search available tests').fill('does not match')
+ expect(available.get_by_text('No tests match your filters.')).to_be_visible()
+ available.get_by_role('button',name='Clear filters').click()
+ available.get_by_label('Sort available tests').select_option('oldest')
+ expect(available.get_by_text('UGC NET January 2023',exact=True)).to_be_visible()
+ expect(custom.get_by_role('button',name='Start attempt')).to_have_count(6)
+ custom.get_by_role('button',name='View all 8 custom tests').click()
+ expect(custom.get_by_role('button',name='Start attempt')).to_have_count(8)
+ expect(custom.get_by_text('Other user private')).to_have_count(0)
+ expect(recent.get_by_role('button',name='View solutions')).to_have_count(5)
+ recent.get_by_role('button',name='View all 22 attempts').click()
+ expect(recent.get_by_role('button',name='View solutions')).to_have_count(22)
+ # Rename the active test and verify membership filter remains based on questions.
+ custom.get_by_label('Custom test unit').select_option(label='Unit 1')
+ custom.get_by_label('Search custom tests').fill('Practice 7')
+ expect(custom.get_by_text('Practice 7',exact=True)).to_be_visible()
+ custom.get_by_role('button',name='Rename Practice 7').click()
+ dialog=page.get_by_role('dialog')
+ dialog.get_by_label('Custom test title').fill('My renamed test')
+ dialog.get_by_role('button',name='Save title').click()
+ expect(dialog).not_to_be_visible(timeout=15000)
+ custom.get_by_label('Search custom tests').fill('My renamed test')
+ expect(custom.get_by_text('My renamed test',exact=True)).to_be_visible()
+ expect(custom.get_by_text('Completed attempts: 2 · Best score: 2 / 6',exact=True)).to_be_visible()
+ expect(page.get_by_text('My renamed test',exact=True).first).to_be_visible()
+ page.reload()
+ expect(custom.get_by_text('My renamed test',exact=True)).to_be_visible(timeout=20000)
+ expect(custom.get_by_label('Custom test unit')).to_be_enabled(timeout=20000)
+ custom.get_by_label('Custom test unit').select_option(label='Unit 2')
+ expect(custom.get_by_text('My renamed test',exact=True)).to_have_count(0)
+ custom.get_by_label('Custom test unit').select_option(label='Unit 1')
+ expect(custom.get_by_text('My renamed test',exact=True)).to_be_visible()
+ # Direct, authenticated fixture API requests cannot rename another user's custom or official exam.
+ assert page.request.get(BASE+'/api/dashboard/insights').status==401
+ assert page.request.post(BASE+'/api/custom-test/rename',data={'title':'bad'}).status==401
+ token={'Authorization':'Bearer fixture-token'}
+ for num in [61008,60000]:
+  assert page.request.post(BASE+'/api/custom-test/rename',headers=token,data={'test_id':str(uuid.UUID(int=num)),'title':'Forbidden'}).status==404
+ assert page.request.post(BASE+'/api/custom-test/rename',headers=token,data={'test_id':str(uuid.UUID(int=61000)),'title':'  '}).status==400
+ assert fixture('check')==baseline
+ # Desktop and small-screen layout; no page-level horizontal overflow.
+ page.screenshot(path='/tmp/forensique-dashboard-desktop.png',animations='disabled',full_page=True)
+ page.set_viewport_size({'width':390,'height':844})
+ assert page.evaluate('document.documentElement.scrollWidth <= innerWidth+1')
+ page.screenshot(path='/tmp/forensique-dashboard-mobile.png',animations='disabled',full_page=True)
+ page.goto(BASE+'/analytics')
+ metric(page,'Tests completed','22')
+ metric(page,'Questions attempted','44')
+ metric(page,'Overall accuracy','50%')
+ metric(page,'Units covered','3 / 3')
+ metric(page,'Correct','22')
+ metric(page,'Incorrect','22')
+ metric(page,'Unattempted','22')
+ metric(page,'Time studied','22m')
+ expect(page.get_by_text('Score trend',exact=True)).to_be_visible()
+ expect(page.get_by_text('Accuracy by unit',exact=True)).to_be_visible()
+ assert not errors,errors
+ print('PASS dashboard/analytics totals, 22+ history, progress, six-card limits, filters, rename persistence, protected rename, mobile layout and no row changes.',flush=True)
+ browser.close()

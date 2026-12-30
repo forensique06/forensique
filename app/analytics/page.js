@@ -6,6 +6,8 @@ import { getSupabaseBrowser } from '@/lib/supabase/browser'
 import { requireRows } from '@/lib/tests/pagination.mjs'
 import { loadAnalyticsResponses } from '@/lib/tests/load-test.mjs'
 import { Alert, AlertDescription } from '@/components/ui/alert'
+import PerformanceOverview from '@/components/performance-overview'
+import { useDashboardInsights } from '@/hooks/use-dashboard-insights'
 import SiteHeader from '@/components/site-header'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
@@ -20,6 +22,8 @@ export default function AnalyticsPage() {
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState(null)
   const [attempts, setAttempts] = useState([])
+  const [userId, setUserId] = useState(null)
+  const { insights, insightsError, retryInsights } = useDashboardInsights(supabase, userId, true)
   const [unitStats, setUnitStats] = useState([])
   const [subtopicStats, setSubtopicStats] = useState([])
   const [timeByUnit, setTimeByUnit] = useState([])
@@ -30,10 +34,11 @@ export default function AnalyticsPage() {
       const { data: { user } } = await supabase.auth.getUser()
       if (!user) { router.replace('/auth'); return }
 
+      setUserId(user.id)
       // Fetch submitted attempts
       const att = await requireRows(() => supabase
         .from('test_attempts')
-        .select('id, submitted_at, score, correct_count, incorrect_count, unattempted_count, time_taken_seconds, test_id, tests(title, total_questions)')
+        .select('id, status, submitted_at, score, correct_count, incorrect_count, unattempted_count, time_taken_seconds, test_id, tests(title, total_questions)')
         .eq('user_id', user.id)
         .neq('status', 'in_progress')
         .order('submitted_at', { ascending: true }).order('id'))
@@ -120,10 +125,14 @@ export default function AnalyticsPage() {
     return (
       <div className="min-h-screen">
         <SiteHeader />
-        <div className="container mx-auto px-4 py-16 max-w-2xl text-center">
-          <h1 className="text-2xl font-bold">No attempts yet</h1>
+        <div className="container mx-auto px-4 py-8 max-w-6xl">
+          <h1 className="text-2xl font-bold mb-6">Performance analytics</h1>
+          <PerformanceOverview attempts={attempts} coverage={insights?.coverage} detailed insightsError={insightsError} onRetry={retryInsights}/>
+          <div className="py-8 text-center">
+          <h2 className="text-2xl font-bold">No attempts yet</h2>
           <p className="text-muted-foreground mt-2">Take your first test to unlock accuracy-by-topic, trend charts, and weak-area callouts.</p>
           <Link href="/dashboard" className="mt-4 inline-block"><Button>Go to dashboard <ArrowRight className="h-4 w-4 ml-1"/></Button></Link>
+          </div>
         </div>
       </div>
     )
@@ -138,6 +147,7 @@ export default function AnalyticsPage() {
         <h1 className="text-2xl font-bold mb-1">Performance analytics</h1>
         <p className="text-sm text-muted-foreground mb-6">Across {attempts.length} submitted attempt{attempts.length === 1 ? '' : 's'}.</p>
 
+        <PerformanceOverview attempts={attempts} coverage={insights?.coverage} detailed insightsError={insightsError} onRetry={retryInsights}/>
         {/* Trend */}
         <Card className="mb-6">
           <CardHeader><CardTitle className="text-base">Score trend</CardTitle></CardHeader>
