@@ -7,6 +7,11 @@ import { getSupabaseBrowser } from "@/lib/supabase/browser";
 import { fetchAllRows } from "@/lib/tests/pagination.mjs";
 import { isOwnCustomTest, splitDashboardTests } from "@/lib/tests/dashboard-tests.mjs";
 import { getCurrentSubscription } from "@/lib/subscriptions/presentation.mjs";
+import PerformanceOverview from "@/components/performance-overview";
+import { useDashboardInsights } from "@/hooks/use-dashboard-insights";
+import { customAttemptStats, examDate, filterOfficial, filterCustom, isCompleted, MONTHS, validateRename } from "@/lib/dashboard/presentation.mjs";
+import { Input } from "@/components/ui/input";
+import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogDescription, DialogFooter } from "@/components/ui/dialog";
 import SiteHeader from "@/components/site-header";
 import SiteFooter from "@/components/site-footer";
 import { Button } from "@/components/ui/button";
@@ -33,6 +38,7 @@ import {
   CircleX,
   Circle,
   RotateCcw,
+  Pencil,
 } from "lucide-react";
 
 function formatAttemptDate(dateValue) {
@@ -51,95 +57,6 @@ function formatAttemptDate(dateValue) {
       minute: "2-digit",
     }),
   };
-}
-
-/*
- * NEW: Extract the actual exam date from the test ID/title.
- *
- * Examples:
- *   UGC_NET_FS_2025_06 -> June 2025
- *   UGC_NET_FS_2024_12 -> December 2024
- *   UGC_NET_FS_2013_09 -> September 2013
- *
- * The returned value is YYYYMM, which makes chronological
- * comparison straightforward.
- */
-function getTestExamDate(test) {
-  const testId = String(test?.test_id || "");
-  const title = String(test?.title || "");
-
-  const idMatch = testId.match(/(?:^|_)(\d{4})_(\d{1,2})(?:_|$)/);
-
-  if (idMatch) {
-    const year = Number(idMatch[1]);
-    const month = Number(idMatch[2]);
-
-    if (month >= 1 && month <= 12) {
-      return year * 100 + month;
-    }
-  }
-
-  const monthNames = {
-    january: 1,
-    february: 2,
-    march: 3,
-    april: 4,
-    may: 5,
-    june: 6,
-    july: 7,
-    august: 8,
-    september: 9,
-    october: 10,
-    november: 11,
-    december: 12,
-  };
-
-  const titleMatch = title.match(
-    /\b(january|february|march|april|may|june|july|august|september|october|november|december)\b\D*(\d{4})\b/i,
-  );
-
-  if (titleMatch) {
-    const month = monthNames[titleMatch[1].toLowerCase()];
-    const year = Number(titleMatch[2]);
-
-    return year * 100 + month;
-  }
-
-  return null;
-}
-
-/*
- * NEW: Sort Available Tests by actual exam date, newest first.
- *
- * If the exam date cannot be determined, created_at remains the
- * fallback ordering, preserving the original database ordering
- * behavior for those tests.
- */
-function sortTestsNewestFirst(tests) {
-  return [...tests].sort((a, b) => {
-    const aExamDate = getTestExamDate(a);
-    const bExamDate = getTestExamDate(b);
-
-    if (aExamDate != null && bExamDate == null) {
-      return -1;
-    }
-
-    if (aExamDate == null && bExamDate != null) {
-      return 1;
-    }
-
-    if (aExamDate != null && bExamDate != null) {
-      if (aExamDate !== bExamDate) {
-        return bExamDate - aExamDate;
-      }
-    }
-
-    const aCreated = a?.created_at ? new Date(a.created_at).getTime() : 0;
-
-    const bCreated = b?.created_at ? new Date(b.created_at).getTime() : 0;
-
-    return bCreated - aCreated;
-  });
 }
 
 function getAccuracy(correct, incorrect) {
@@ -225,6 +142,24 @@ function DeleteConfirmation({ test, deleting, onCancel, onConfirm }) {
   );
 }
 
+const initialOfficial = { search: "", year: "", month: "", access: "", sort: "newest" };
+const initialCustom = { search: "", unit: "", sort: "newest" };
+
+function FilterSelect({ label, value, onChange, options, disabled }) {
+  return <select aria-label={label} value={value} onChange={e => onChange(e.target.value)} disabled={disabled}
+    className="h-10 w-full rounded-md border border-input bg-background px-3 text-sm disabled:opacity-60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring">
+    {options.map(([val, text]) => <option key={val} value={val}>{text}</option>)}
+  </select>;
+}
+function ViewAll({ count, pageSize, expanded, onChange, label }) {
+  if (count <= pageSize) return null;
+  return <div className="mt-4 flex justify-center">
+    <Button variant="outline" onClick={() => onChange(!expanded)} aria-expanded={expanded}>
+      {expanded ? "Show less" : "View all " + count + " " + label}
+    </Button>
+  </div>;
+}
+
 function DashboardInner() {
   const supabase = getSupabaseBrowser();
   const router = useRouter();
@@ -238,6 +173,21 @@ function DashboardInner() {
   const [subscription, setSubscription] = useState(null);
 
   const [starting, setStarting] = useState(null);
+  const [attemptsError, setAttemptsError] = useState(false);
+  const [testsLoadError, setTestsLoadError] = useState(false);
+  const [insightsRevision, setInsightsRevision] = useState(0);
+  const { insights, insightsError, retryInsights } = useDashboardInsights(supabase, user?.id, false, insightsRevision);
+  const [officialFilters, setOfficialFilters] = useState(initialOfficial);
+  const [customFilters, setCustomFilters] = useState(initialCustom);
+  const [allOfficial, setAllOfficial] = useState(false);
+  const [allCustom, setAllCustom] = useState(false);
+  const [allRecent, setAllRecent] = useState(false);
+  const [renameTarget, setRenameTarget] = useState(null);
+  const [renameTitle, setRenameTitle] = useState("");
+  const [renameBusy, setRenameBusy] = useState(false);
+  const [renameError, setRenameError] = useState(null);
+  function changeOfficial(key, value) { setOfficialFilters(f => ({ ...f, [key]: value })); setAllOfficial(false); }
+  function changeCustom(key, value) { setCustomFilters(f => ({ ...f, [key]: value })); setAllCustom(false); }
 
   const [deleteTarget, setDeleteTarget] = useState(null);
   const [deleteBusy, setDeleteBusy] = useState(false);
@@ -259,7 +209,7 @@ function DashboardInner() {
 
         setUser(user);
 
-        const [{ data: prof }, { data: ts, error: testsError }, { data: at }, { data: subs }] =
+        const [{ data: prof }, { data: ts, error: testsError }, { data: at, error: attemptsLoadError }, { data: subs }] =
           await Promise.all([
             supabase
               .from("profiles")
@@ -276,7 +226,7 @@ function DashboardInner() {
               .or(`is_user_generated.eq.false,created_by.eq.${user.id}`)
               .order("created_at", { ascending: false }).order("id")),
 
-            supabase
+            fetchAllRows(() => supabase
               .from("test_attempts")
               .select(
                 `
@@ -303,8 +253,7 @@ function DashboardInner() {
               `,
               )
               .eq("user_id", user.id)
-              .order("started_at", { ascending: false })
-              .limit(20),
+              .order("started_at", { ascending: false }).order("id")),
 
             supabase
               .from("subscriptions")
@@ -318,15 +267,19 @@ function DashboardInner() {
 
         // Preserve public exam-date sorting; custom tests are sorted separately.
         if (testsError) {
+          setTestsLoadError(true);
           setDeleteError("Unable to load tests: " + testsError.message);
         } else {
-          setTests(sortTestsNewestFirst(ts || []));
+          setTests(ts || []);
         }
 
-        setAttempts(at || []);
+        if (attemptsLoadError) setAttemptsError(true);
+        else setAttempts(at || []);
         setSubscription(getCurrentSubscription(subs));
       } catch (error) {
         console.error("Dashboard loading failed:", error);
+        setAttemptsError(true);
+        setTestsLoadError(true);
       } finally {
         setLoading(false);
       }
@@ -411,6 +364,7 @@ function DashboardInner() {
       );
 
       setDeleteTarget(null);
+      setInsightsRevision(v => v + 1);
     } catch (error) {
       console.error("Delete custom test failed:", error);
 
@@ -418,6 +372,28 @@ function DashboardInner() {
     } finally {
       setDeleteBusy(false);
     }
+  }
+
+  async function saveRename(event) {
+    event.preventDefault();
+    if (!renameTarget || renameBusy) return;
+    const title = validateRename(renameTarget.id, renameTitle);
+    if (!title) { setRenameError("Enter a title of 1–120 characters."); return; }
+    setRenameBusy(true); setRenameError(null);
+    try {
+      const { data: { session } } = await supabase.auth.getSession();
+      if (!session?.access_token) throw new Error("Your session has expired. Please sign in again.");
+      const res = await fetch("/api/custom-test/rename", {
+        method: "POST", headers: { "Content-Type": "application/json", Authorization: "Bearer " + session.access_token },
+        body: JSON.stringify({ test_id: renameTarget.id, title }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || "Unable to rename test.");
+      setTests(current => current.map(t => t.id === data.id ? { ...t, title: data.title } : t));
+      setAttempts(current => current.map(a => a.test_id === data.id && a.tests ? { ...a, tests: { ...a.tests, title: data.title } } : a));
+      setRenameTarget(null);
+    } catch (e) { setRenameError(e.message || "Unable to rename test."); }
+    finally { setRenameBusy(false); }
   }
 
   if (loading) {
@@ -445,13 +421,8 @@ function DashboardInner() {
    * Recent Attempts even if there is stale data somewhere.
    */
   const submitted = attempts.filter(
-    (attempt) => attempt.status !== "in_progress" && attempt.tests,
-  );
-
-  const isSubActive =
-    subscription &&
-    subscription.status === "active" &&
-    new Date(subscription.expires_at) > new Date();
+    (attempt) => isCompleted(attempt) && attempt.tests,
+  ).sort((a,b) => (Date.parse(b.submitted_at || b.started_at) || 0) - (Date.parse(a.submitted_at || a.started_at) || 0));
 
   // Only plans with the `tests` entitlement unlock premium tests and the
   // custom-test builder. Notes-only subscriptions must not unlock test content.
@@ -464,6 +435,11 @@ function DashboardInner() {
 
   const { availableTests, myCustomTests } = splitDashboardTests(tests, user?.id);
 
+  const officialMatches = filterOfficial(availableTests, officialFilters);
+  const customMatches = filterCustom(myCustomTests, { ...customFilters, unit: insights ? customFilters.unit : "" }, insights?.customUnits);
+  const years = [...new Set(availableTests.map(t => examDate(t).year).filter(Boolean))].sort((a,b)=>b-a);
+  const months = [...new Set(availableTests.map(t => examDate(t).month).filter(Boolean))].sort((a,b)=>a-b);
+  const stats = customAttemptStats(attempts);
   function renderTestCard(test) {
     const gated = test.is_premium && !isTestEntitled;
     const ownCustomTest = isOwnCustomTest(test, user?.id);
@@ -481,6 +457,11 @@ function DashboardInner() {
                 {test.duration_minutes} min ·{" "}
                 {test.test_type.replace("_", " ")}
               </CardDescription>
+              {ownCustomTest && <div className="mt-2 space-y-1 text-xs text-muted-foreground">
+                <p>Created {formatAttemptDate(test.created_at).date || "—"}</p>
+                {insights && <p>{(insights.units || []).filter(u => insights.customUnits[test.id]?.includes(u.id)).map(u => u.name).join(", ") || "Units unavailable"}</p>}
+                <p>{attemptsError ? "Attempt history unavailable" : `Completed attempts: ${stats.get(test.id)?.count || 0} · Best score: ${stats.get(test.id)?.best == null ? "—" : stats.get(test.id).best + " / " + (test.total_questions * (test.marks_per_question ?? 2))}`}</p>
+              </div>}
             </div>
 
             <div className="flex items-center gap-2 shrink-0">
@@ -488,7 +469,7 @@ function DashboardInner() {
                 <Badge variant="secondary">Free</Badge>
               )}
 
-              {test.is_premium && !isSubActive && (
+              {test.is_premium && (
                 <Badge variant="outline">Premium</Badge>
               )}
             </div>
@@ -496,7 +477,7 @@ function DashboardInner() {
         </CardHeader>
 
         <CardContent>
-          <div className="flex gap-2">
+          <div className="flex flex-wrap gap-2">
             {gated ? (
               <Link href="/pricing" className="flex-1">
                 <Button
@@ -523,7 +504,11 @@ function DashboardInner() {
               </Button>
             )}
 
-            {ownCustomTest && (
+            {ownCustomTest && <>
+              <Button type="button" size="sm" variant="outline" aria-label={`Rename ${test.title}`} title="Rename custom test"
+                onClick={() => { setRenameTarget(test); setRenameTitle(test.title); setRenameError(null); }}>
+                <Pencil className="h-4 w-4" /><span className="hidden sm:inline ml-1">Rename</span>
+              </Button>
               <Button
                 type="button"
                 size="sm"
@@ -539,7 +524,7 @@ function DashboardInner() {
                 <Trash2 className="h-4 w-4" />
                 <span className="hidden sm:inline">Delete</span>
               </Button>
-            )}
+            </>}
           </div>
         </CardContent>
       </Card>
@@ -594,6 +579,9 @@ function DashboardInner() {
           </Alert>
         )}
 
+        <PerformanceOverview attempts={attempts} coverage={insights?.coverage} attemptsError={attemptsError}
+          insightsError={insightsError} onRetry={retryInsights}/>
+        {attemptsError && <Alert variant="destructive" className="mb-6"><AlertDescription>Attempt history could not be loaded. Reload the page to try again.</AlertDescription></Alert>}
         {/* CONTINUE WHERE YOU LEFT OFF */}
         {inProgress.length > 0 && (
           <div className="mb-8">
@@ -602,36 +590,31 @@ function DashboardInner() {
             </h2>
 
             <div className="grid gap-3 md:grid-cols-2">
-              {inProgress.map((attempt) => (
-                <Card key={attempt.id}>
-                  <CardContent className="pt-6 flex justify-between items-center gap-3">
-                    <div className="min-w-0">
-                      <div className="font-medium truncate">
-                        {attempt.tests?.title}
+              {inProgress.map((attempt) => {
+                const total = Number(attempt.tests.total_questions || 0);
+                const known = insights && Object.hasOwn(insights.progress, attempt.id);
+                const answered = known ? Math.min(total, insights.progress[attempt.id]) : null;
+                const percent = answered == null || !total ? 0 : Math.round(answered * 100 / total);
+                return <Card key={attempt.id}>
+                  <CardContent className="pt-6">
+                    <div className="flex justify-between items-start gap-3">
+                      <div className="min-w-0">
+                        <div className="font-medium break-words">{attempt.tests.title}</div>
+                        <div className="text-xs text-muted-foreground mt-1">Started {formatAttemptDate(attempt.started_at).date}</div>
                       </div>
-
-                      <div className="text-xs text-muted-foreground mt-1 flex items-center gap-1.5">
-                        <Clock3 className="h-3.5 w-3.5" />
-                        Started{" "}
-                        {new Date(attempt.started_at).toLocaleString("en-IN", {
-                          day: "2-digit",
-                          month: "short",
-                          year: "numeric",
-                          hour: "numeric",
-                          minute: "2-digit",
-                        })}
-                      </div>
+                      <Link href={`/attempt/${attempt.id}`}><Button size="sm" className="gap-1"><RotateCw className="h-4 w-4"/> Resume</Button></Link>
                     </div>
-
-                    <Link href={`/attempt/${attempt.id}`}>
-                      <Button size="sm" className="gap-1 shrink-0">
-                        <RotateCw className="h-4 w-4" />
-                        Resume
-                      </Button>
-                    </Link>
+                    {known ? <div className="mt-4">
+                      <div className="flex flex-wrap justify-between gap-1 text-xs text-muted-foreground mb-2">
+                        <span>{answered} / {total} answered · {total - answered} remaining</span><span>{percent}%</span>
+                      </div>
+                      <div role="progressbar" aria-label="Questions answered" aria-valuenow={percent} aria-valuemin={0} aria-valuemax={100} className="h-2 rounded-full bg-muted overflow-hidden">
+                        <div className="h-full rounded-full bg-primary" style={{ width: percent + "%" }}/>
+                      </div>
+                    </div> : <p className="mt-3 text-xs text-muted-foreground">{insightsError ? "Progress unavailable" : "Loading progress…"}</p>}
                   </CardContent>
-                </Card>
-              ))}
+                </Card>;
+              })}
             </div>
           </div>
         )}
@@ -644,7 +627,17 @@ function DashboardInner() {
             </h2>
           </div>
 
-          {availableTests.length === 0 ? (
+          <div className="flex flex-col gap-3 mb-4">
+            <Input aria-label="Search available tests" placeholder="Search available tests…" value={officialFilters.search} onChange={e => changeOfficial("search", e.target.value)}/>
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+              <FilterSelect label="Exam year" value={officialFilters.year} onChange={v=>changeOfficial("year",v)} options={[["","All years"],...years.map(y=>[String(y),String(y)])]}/>
+              <FilterSelect label="Exam session" value={officialFilters.month} onChange={v=>changeOfficial("month",v)} options={[["","All sessions"],...months.map(m=>[String(m),MONTHS[m-1]])]}/>
+              <FilterSelect label="Test access" value={officialFilters.access} onChange={v=>changeOfficial("access",v)} options={[["","All access"],["free","Free"],["premium","Premium"]]}/>
+              <FilterSelect label="Sort available tests" value={officialFilters.sort} onChange={v=>changeOfficial("sort",v)} options={[["newest","Newest first"],["oldest","Oldest first"]]}/>
+            </div>
+            <div className="flex justify-between items-center text-xs text-muted-foreground"><span>{officialMatches.length} of {availableTests.length} tests</span><button className="underline" onClick={()=>{setOfficialFilters(initialOfficial);setAllOfficial(false);}}>Clear filters</button></div>
+          </div>
+          {testsLoadError ? <p className="text-sm text-muted-foreground">Available tests could not be loaded.</p> : availableTests.length === 0 ? (
             <Card>
               <CardContent className="pt-6 text-center text-sm text-muted-foreground">
                 No tests published yet.
@@ -665,11 +658,12 @@ function DashboardInner() {
                 )}
               </CardContent>
             </Card>
-          ) : (
+          ) : officialMatches.length === 0 ? <Card><CardContent className="pt-6 text-center text-sm text-muted-foreground">No tests match your filters.</CardContent></Card> : (
             <div className="grid gap-3 md:grid-cols-2">
-              {availableTests.map(renderTestCard)}
+              {(allOfficial ? officialMatches : officialMatches.slice(0,6)).map(renderTestCard)}
             </div>
           )}
+          <ViewAll count={officialMatches.length} pageSize={6} expanded={allOfficial} onChange={setAllOfficial} label="available tests"/>
         </section>
 
         {/* MY CUSTOM TESTS */}
@@ -681,7 +675,7 @@ function DashboardInner() {
             {isTestEntitled ? (
               <Link
                 href="/custom-test"
-                className="text-xs text-primary hover:underline inline-flex items-center gap-1"
+                className="inline-flex items-center gap-1 rounded-md bg-primary text-primary-foreground hover:bg-primary/90 px-3 py-2 text-xs font-medium"
               >
                 <Sparkles className="h-3 w-3" />
                 Build a custom test
@@ -696,25 +690,35 @@ function DashboardInner() {
               </Link>
             )}
           </div>
-          {myCustomTests.length === 0 ? (
+          <div className="flex flex-col gap-3 mb-4">
+            <Input aria-label="Search custom tests" placeholder="Search custom tests…" value={customFilters.search} onChange={e=>changeCustom("search",e.target.value)}/>
+            <div className="grid grid-cols-2 gap-2">
+              <FilterSelect label="Custom test unit" value={customFilters.unit} onChange={v=>changeCustom("unit",v)} disabled={!insights} options={[["","All units"],...(insights?.units || []).map(u=>[u.id,u.name])]}/>
+              <FilterSelect label="Sort custom tests" value={customFilters.sort} onChange={v=>changeCustom("sort",v)} options={[["newest","Newest first"],["oldest","Oldest first"]]}/>
+            </div>
+            <div className="flex justify-between items-center text-xs text-muted-foreground"><span>{customMatches.length} of {myCustomTests.length} tests</span><button className="underline" onClick={()=>{setCustomFilters(initialCustom);setAllCustom(false);}}>Clear filters</button></div>
+            {insightsError && <p className="text-xs text-muted-foreground">Unit filter temporarily unavailable.</p>}
+          </div>
+          {testsLoadError ? <p className="text-sm text-muted-foreground">Custom tests could not be loaded.</p> : myCustomTests.length === 0 ? (
             <Card>
               <CardContent className="pt-6 text-center text-sm text-muted-foreground">
                 No custom tests yet.
               </CardContent>
             </Card>
-          ) : (
+          ) : customMatches.length === 0 ? <Card><CardContent className="pt-6 text-center text-sm text-muted-foreground">No custom tests match your filters.</CardContent></Card> : (
             <div className="grid gap-3 md:grid-cols-2">
-              {myCustomTests.map(renderTestCard)}
+              {(allCustom ? customMatches : customMatches.slice(0,6)).map(renderTestCard)}
             </div>
           )}
+          <ViewAll count={customMatches.length} pageSize={6} expanded={allCustom} onChange={setAllCustom} label="custom tests"/>
         </section>
 
         {/* RECENT ATTEMPTS */}
         {submitted.length > 0 && (
-          <div>
+          <section aria-labelledby="recent-attempts-heading">
             <div className="flex items-center justify-between mb-3">
               <div>
-                <h2 className="text-sm font-semibold text-muted-foreground uppercase tracking-wider">
+                <h2 id="recent-attempts-heading" className="text-sm font-semibold text-muted-foreground uppercase tracking-wider">
                   Recent attempts
                 </h2>
 
@@ -725,7 +729,7 @@ function DashboardInner() {
             </div>
 
             <div className="space-y-3">
-              {submitted.map((attempt) => {
+              {(allRecent ? submitted : submitted.slice(0,5)).map((attempt) => {
                 const correct = Number(attempt.correct_count ?? 0);
 
                 const incorrect = Number(attempt.incorrect_count ?? 0);
@@ -888,12 +892,23 @@ function DashboardInner() {
                 );
               })}
             </div>
-          </div>
+            <ViewAll count={submitted.length} pageSize={5} expanded={allRecent} onChange={setAllRecent} label="attempts"/>
+          </section>
         )}
       </main>
 
       <SiteFooter />
 
+      <Dialog open={!!renameTarget} onOpenChange={open => { if (!open && !renameBusy) setRenameTarget(null); }}>
+        <DialogContent>
+          <DialogHeader><DialogTitle>Rename custom test</DialogTitle><DialogDescription>Only the title changes. Questions and attempts stay the same.</DialogDescription></DialogHeader>
+          <form onSubmit={saveRename} className="space-y-4">
+            <Input aria-label="Custom test title" value={renameTitle} maxLength={120} onChange={e=>setRenameTitle(e.target.value)} disabled={renameBusy} autoFocus/>
+            {renameError && <Alert variant="destructive"><AlertDescription>{renameError}</AlertDescription></Alert>}
+            <DialogFooter><Button type="button" variant="outline" disabled={renameBusy} onClick={()=>setRenameTarget(null)}>Cancel</Button><Button type="submit" disabled={renameBusy || !renameTitle.trim()}>{renameBusy ? "Saving…" : "Save title"}</Button></DialogFooter>
+          </form>
+        </DialogContent>
+      </Dialog>
       <DeleteConfirmation
         test={deleteTarget}
         deleting={deleteBusy}

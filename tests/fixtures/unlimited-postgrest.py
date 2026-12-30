@@ -25,10 +25,15 @@ def match(r,args):
  for k,vs in args.items():
   if k in ('select','order','offset','limit','on_conflict'):continue
   for v in vs:
+   if k=='or':
+    options=v.strip('()').split(',')
+    if not any(match(r,{part.split('.',1)[0]:[part.split('.',1)[1]]}) for part in options):return False
+    continue
    value=r.get(k)
    if k.startswith('test_attempts.'):
     parent=next((a for a in DB['test_attempts'] if a['id']==r.get('attempt_id')), {})
     value=parent.get(k.split('.')[1])
+   if v=='not.is.null' and value is None:return False
    if v.startswith('eq.') and str(value).lower()!=v[3:].lower():return False
    if v.startswith('neq.') and str(value).lower()==v[4:].lower():return False
    if v.startswith('in.(') and str(r.get(k)) not in v[4:-1].split(','):return False
@@ -90,6 +95,26 @@ class Handler(BaseHTTPRequestHandler):
      for s in DB['subscriptions']:
       if s['user_id']==U:s['cancel_at_period_end']=True
     return self.send(data={'ok':True})
+   if p.path=='/fixture/dashboard-management':
+    with lock:
+     other='10000000-0000-0000-0000-000000000002'
+     for i in range(12):
+      month=['June','December','January','August'][i%4];year=2025-i//4
+      DB['tests'].append({'id':str(uuid.UUID(int=60000+i)),'title':f'UGC NET {month} {year}', 'status':'published','created_at':now(),'created_by':None,'is_user_generated':False,'test_type':'previous_year','is_premium':i%2==1,'total_questions':20,'duration_minutes':20,'marks_per_question':2})
+     for i in range(9):
+      id=str(uuid.UUID(int=61000+i))
+      DB['tests'].append({'id':id,'title':f'Practice {i+1}' if i<8 else 'Other user private', 'status':'published','created_at':f'2025-01-{i+1:02d}T00:00:00Z','created_by':U if i<8 else other,'is_user_generated':True,'test_type':'custom','is_premium':True,'total_questions':3,'duration_minutes':3,'marks_per_question':2})
+      # Tests contain a single unit and a real manifest. Titles intentionally do not mention units.
+      questions=[q for q in Q if q['unit_id']==[unit,unit2,unit10][i%3]][:3]
+      DB['test_questions'].extend({'test_id':id,'question_id':q['id'],'position':j+1} for j,q in enumerate(questions))
+     for i in range(24):
+      id=str(uuid.UUID(int=62000+i));testid=str(uuid.UUID(int=61000+(i%8 if i<23 else 8)))
+      status='in_progress' if i==22 else 'auto_submitted' if i==21 else 'submitted'
+      DB['test_attempts'].append({'id':id,'test_id':testid,'user_id':U if i<23 else other,'status':status,'started_at':f'2025-02-{i+1:02d}T00:00:00Z','submitted_at':None if status=='in_progress' else f'2025-02-{i+1:02d}T00:01:00Z','score':2,'correct_count':1,'incorrect_count':1,'unattempted_count':1,'time_taken_seconds':60})
+      questions=[r for r in DB['test_questions'] if r['test_id']==testid]
+      for j,q in enumerate(questions):
+       DB['attempt_responses'].append({'attempt_id':id,'question_id':q['question_id'],'selected_option_id':'A' if j==0 else 'B' if j==1 and status!='in_progress' else None,'is_correct':True if j==0 and status!='in_progress' else False if j==1 and status!='in_progress' else None,'time_spent_seconds':10})
+    return self.send(data={'ok':True})
    if p.path=='/fixture/dashboard':
     with lock:
      for i,title,year,owner,is_custom in [(1,'Public 2025',2025,None,False),(2,'Public 2024',2024,None,False),(3,'Unit 1 · 20 Q',None,U,True),(4,'Other user custom',None,'10000000-0000-0000-0000-000000000002',True)]:
@@ -121,7 +146,7 @@ class Handler(BaseHTTPRequestHandler):
      for r in matched:
       x=dict(r)
       if table=='test_attempts' and 'tests(' in sel:x['tests']=next((t for t in DB['tests'] if t['id']==r['test_id']),None)
-      if table=='attempt_responses' and 'test_attempts!inner' in sel:x['questions']=QMAP[r['question_id']]
+      if table=='attempt_responses' and ('test_attempts!inner' in sel or 'questions(' in sel):x['questions']=QMAP[r['question_id']]
       if table=='test_questions' and 'questions(' in sel:
        q=dict(QMAP[r['question_id']]); q.update(question_options=[{'id':q['id']+'-a','option_id':'A','option_text':'Option A','sort_order':1},{'id':q['id']+'-b','option_id':'B','option_text':'Option B','sort_order':2}],question_statements=[],question_match_items=[],passages=None)
        if 'answers(*)' in sel:q.update(answers={'question_id':q['id'],'correct_option_id':'A'},units={'name':'Unit 1'},topics=None,subtopics=None)
@@ -148,6 +173,8 @@ class Handler(BaseHTTPRequestHandler):
      return self.send(201)
     if method=='PATCH':
      for r in matched:r.update(payload)
+     if 'return=representation' in self.headers.get('Prefer',''):
+      return self.send(data=matched[0] if matched and 'vnd.pgrst.object' in self.headers.get('Accept','') else matched)
      return self.send(204)
     if method=='DELETE':
      DB[table]=[r for r in rows if r not in matched];return self.send(204)
