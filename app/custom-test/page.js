@@ -10,7 +10,8 @@ import { Alert, AlertDescription } from '@/components/ui/alert'
 import { Checkbox } from '@/components/ui/checkbox'
 import { Label } from '@/components/ui/label'
 import { Input } from '@/components/ui/input'
-import { Loader2, Sparkles, PlayCircle } from 'lucide-react'
+import { Loader2, Sparkles, PlayCircle, CalendarDays } from 'lucide-react'
+import { ALL_PAPERS, sessionsInRange } from '@/lib/tests/paper-range.mjs'
 
 const DIFFICULTIES = ['easy', 'medium', 'hard']
 
@@ -25,8 +26,13 @@ export default function CustomTestBuilderPage() {
   const [selectedTopics, setSelectedTopics] = useState(new Set())
   const [selectedDifficulties, setSelectedDifficulties] = useState(new Set(['easy', 'medium', 'hard']))
   const [count, setCount] = useState(20)
-  const [matchCount, setMatchCount] = useState(0)
-  const [matchLoading, setMatchLoading] = useState(false)
+  const [paperRange, setPaperRange] = useState(ALL_PAPERS)
+  const [catalogue, setCatalogue] = useState(null)
+  const [catalogueError, setCatalogueError] = useState(null)
+  const [catalogueRetry, setCatalogueRetry] = useState(0)
+  const [allMatching, setAllMatching] = useState(false)
+  const [matchResult, setMatchResult] = useState(null)
+  const [matchRetry, setMatchRetry] = useState(0)
   const [creating, setCreating] = useState(false)
   const [error, setError] = useState(null)
 
@@ -63,26 +69,77 @@ export default function CustomTestBuilderPage() {
     })()
   }, [supabase, router])
 
-  // Debounced live match counter
+  // The server uses the same published-paper catalogue for preview and creation.
   useEffect(() => {
     if (loading || !entitled) return
-    setMatchLoading(true)
-    let cancelled = false
-    const handle = setTimeout(async () => {
-      let q = supabase.from('questions').select('id', { count: 'exact', head: true }).eq('status', 'published')
-      if (selectedUnits.size > 0) q = q.in('unit_id', [...selectedUnits])
-      if (selectedTopics.size > 0) q = q.in('topic_id', [...selectedTopics])
-      if (selectedDifficulties.size > 0 && selectedDifficulties.size < 3) {
-        q = q.in('difficulty', [...selectedDifficulties])
+    const controller = new AbortController()
+    setCatalogueError(null)
+    ;(async () => {
+      try {
+        const { data: { session } } = await supabase.auth.getSession()
+        if (!session?.access_token) throw new Error('Please sign in again.')
+        const res = await fetch('/api/custom-test/papers', {
+          headers: { Authorization: `Bearer ${session.access_token}` },
+          cache: 'no-store', signal: controller.signal,
+        })
+        const data = await res.json()
+        if (!res.ok) throw new Error(data.error || 'Unable to load paper ranges.')
+        if (!controller.signal.aborted) setCatalogue(data.sessions || [])
+      } catch (err) {
+        if (!controller.signal.aborted) setCatalogueError(err.message || 'Unable to load paper ranges.')
       }
-      const { count, error } = await q
-      if (cancelled) return
-      if (error) { setMatchCount(0); setError(error.message) }
-      else { setMatchCount(count || 0); setError(null) }
-      setMatchLoading(false)
+    })()
+    return () => controller.abort()
+  }, [loading, entitled, supabase, catalogueRetry])
+
+  const filters = {
+    unit_ids: [...selectedUnits], topic_ids: [...selectedTopics],
+    difficulties: [...selectedDifficulties], paper_range: paperRange,
+  }
+  const filterKey = JSON.stringify(filters)
+  // Associate results with the exact filter state; never enable Build with a
+  // count from a previous range. Abort abandoned requests on rapid changes.
+  const matchCurrent = matchResult?.key === filterKey && matchResult?.retry === matchRetry
+  const matchLoading = !matchCurrent
+  const matchCount = matchCurrent ? matchResult.count : 0
+  const matchError = matchCurrent ? matchResult.error : null
+  useEffect(() => {
+    if (loading || !entitled) return
+    const controller = new AbortController()
+    const handle = setTimeout(async () => {
+      try {
+        const { data: { session } } = await supabase.auth.getSession()
+        if (!session?.access_token) throw new Error('Please sign in again.')
+        const res = await fetch('/api/custom-test/count', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${session.access_token}` },
+          body: filterKey, signal: controller.signal,
+        })
+        const data = await res.json()
+        if (!res.ok) throw new Error(data.error || 'Unable to count matching questions.')
+        if (!Number.isSafeInteger(data.count) || data.count < 0) throw new Error('Unable to count matching questions.')
+        if (!controller.signal.aborted) setMatchResult({ key: filterKey, retry: matchRetry, count: data.count })
+      } catch (err) {
+        if (!controller.signal.aborted) setMatchResult({ key: filterKey, retry: matchRetry, count: 0, error: err.message || 'Unable to count matching questions.' })
+      }
     }, 300)
-    return () => { cancelled = true; clearTimeout(handle) }
-  }, [selectedUnits, selectedTopics, selectedDifficulties, loading, entitled, supabase])
+    return () => { controller.abort(); clearTimeout(handle) }
+  }, [filterKey, matchRetry, loading, entitled, supabase])
+
+  const sessions = catalogue || []
+  const years = [...new Set(sessions.map(s => s.year))]
+  function changeRangeMode(mode) {
+    if (mode === 'all') { setPaperRange(ALL_PAPERS); return }
+    if (!sessions.length) return
+    if (mode === 'year') setPaperRange({ mode, from: years[0], to: years.at(-1) })
+    else setPaperRange({ mode, from: sessions[0].key, to: sessions.at(-1).key })
+  }
+  function changeEndpoint(key, value) {
+    setPaperRange(current => ({ ...current, [key]: current.mode === 'year' ? Number(value) : value }))
+  }
+  const papersInRange = sessionsInRange(sessions, paperRange).reduce((sum, s) => sum + s.paperCount, 0)
+  const requestedCount = allMatching ? matchCount : count
+  const buildCount = Math.min(requestedCount, matchCount)
 
   function toggle(set, setSet, id) {
     const next = new Set(set); next.has(id) ? next.delete(id) : next.add(id); setSet(next)
@@ -94,17 +151,17 @@ export default function CustomTestBuilderPage() {
   }, [topics, selectedUnits])
 
   async function build() {
+    if (!matchCurrent || matchError || buildCount < 1 || creating) return
     setError(null); setCreating(true)
     try {
       const { data: { session } } = await supabase.auth.getSession()
+      if (!session?.access_token) throw new Error('Please sign in again.')
       const res = await fetch('/api/custom-test/create', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${session.access_token}` },
         body: JSON.stringify({
-          unit_ids: [...selectedUnits],
-          topic_ids: [...selectedTopics],
-          difficulties: [...selectedDifficulties],
-          count: Math.min(count, matchCount),
+          ...filters,
+          count: buildCount,
         }),
       })
       const j = await res.json()
@@ -147,17 +204,52 @@ export default function CustomTestBuilderPage() {
     )
   }
 
-  const canBuild = !matchLoading && matchCount > 0 && Number.isSafeInteger(count) && count > 0 && !creating
+  const canBuild = !matchLoading && !matchError && matchCount > 0 && Number.isSafeInteger(buildCount) && buildCount > 0 && !creating
 
   return (
     <div className="min-h-screen">
       <SiteHeader />
       <div className="container mx-auto px-4 py-8 max-w-4xl">
         <div className="flex items-center gap-2 mb-1"><Sparkles className="h-5 w-5 text-primary"/><h1 className="text-2xl font-bold">Build a custom test</h1></div>
-        <p className="text-sm text-muted-foreground mb-6">Filter by unit, topic, and difficulty. We&apos;ll pick questions at random from the matching pool.</p>
+        <p className="text-sm text-muted-foreground mb-6">Filter by paper range, unit, topic, and difficulty. We&apos;ll pick questions at random from the matching pool.</p>
 
         <div className="grid lg:grid-cols-[1fr_320px] gap-4">
-          <div className="space-y-4">
+          <fieldset disabled={creating} className="min-w-0 space-y-4">
+            <Card>
+              <CardHeader><CardTitle className="text-sm flex items-center gap-2"><CalendarDays className="h-4 w-4" aria-hidden="true"/>Paper range</CardTitle></CardHeader>
+              <CardContent className="space-y-3">
+                <div role="group" aria-label="Paper range mode" className="flex flex-wrap gap-2">
+                  {[["all", "All papers"], ["year", "Year-wise"], ["session", "Month-year-wise"]].map(([mode, label]) => (
+                    <Button key={mode} type="button" size="sm" variant={paperRange.mode === mode ? 'default' : 'outline'}
+                      aria-pressed={paperRange.mode === mode} disabled={mode !== 'all' && !sessions.length}
+                      onClick={() => changeRangeMode(mode)}>{label}</Button>
+                  ))}
+                </div>
+                {paperRange.mode === 'all' ? (
+                  <p className="text-xs text-muted-foreground">Include questions from the entire question bank.</p>
+                ) : (
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    {['from','to'].map(key => {
+                      const other = key === 'from' ? 'to' : 'from'
+                      const list = paperRange.mode === 'year' ? years.map(y=>({ key:y, label:String(y) })) : sessions
+                      const opts = list.filter(o=>key === 'from' ? o.key <= paperRange[other] : o.key >= paperRange[other])
+                      const label = (key === 'from' ? 'From ' : 'To ') + (paperRange.mode === 'year' ? 'year' : 'session')
+                      return <div key={key} className="min-w-0">
+                        <Label htmlFor={'paper-range-' + key} className="text-xs">{label}</Label>
+                        <select id={'paper-range-' + key} value={paperRange[key]} onChange={e=>changeEndpoint(key,e.target.value)}
+                          className="mt-1 w-full h-10 rounded-md border border-input bg-background px-3 text-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring">
+                          {opts.map(o=><option key={o.key} value={o.key}>{o.label}</option>)}
+                        </select>
+                      </div>
+                    })}
+                  </div>
+                )}
+                {catalogue && paperRange.mode !== 'all' && <p className="text-xs text-muted-foreground">{papersInRange} {papersInRange === 1 ? 'available paper' : 'available papers'} in this range (inclusive).</p>}
+                {catalogueError && <p className="text-xs text-muted-foreground">{catalogueError} <button type="button" className="underline" onClick={()=>setCatalogueRetry(v=>v+1)}>Retry paper ranges</button></p>}
+                {!catalogue && !catalogueError && <p className="text-xs text-muted-foreground">Loading paper sessions…</p>}
+                {catalogue && !sessions.length && <p className="text-xs text-muted-foreground">No dated papers are available.</p>}
+              </CardContent>
+            </Card>
             <Card>
               <CardHeader><CardTitle className="text-sm">Units ({selectedUnits.size || 'all'})</CardTitle></CardHeader>
               <CardContent>
@@ -211,18 +303,18 @@ export default function CustomTestBuilderPage() {
               <CardContent className="space-y-2">
                 <div className="flex flex-wrap gap-2">
                   {[10, 20, 30, 50, 100].map((n) => (
-                    <Button key={n} variant={count === n ? 'default' : 'outline'} size="sm" onClick={() => setCount(n)}>{n}</Button>
+                    <Button key={n} variant={!allMatching && count === n ? 'default' : 'outline'} size="sm" onClick={() => { setAllMatching(false); setCount(n) }}>{n}</Button>
                   ))}
-                  <Button variant={count === matchCount ? 'default' : 'outline'} size="sm" disabled={matchLoading || matchCount === 0} onClick={() => setCount(matchCount)}>All matching</Button>
+                  <Button variant={allMatching ? 'default' : 'outline'} size="sm" disabled={matchLoading || !!matchError || matchCount === 0} onClick={() => setAllMatching(true)}>All matching</Button>
                 </div>
                 <div>
                   <Label htmlFor="count" className="text-xs">Custom</Label>
-                  <Input id="count" type="number" min={1} max={matchCount || undefined} value={count} onChange={(e) => setCount(parseInt(e.target.value) || 1)} className="max-w-[150px]"/>
-                  <p className="text-xs text-muted-foreground mt-1">Maximum: {matchCount.toLocaleString()} matching questions.</p>
+                  <Input id="count" type="number" min={1} max={matchCount || undefined} value={allMatching && !matchLoading && matchCount > 0 ? matchCount : count} onChange={(e) => { setAllMatching(false); setCount(parseInt(e.target.value) || 1) }} className="max-w-[150px]"/>
+                  <p className="text-xs text-muted-foreground mt-1">Maximum: {matchLoading ? 'calculating…' : matchError ? 'unavailable' : matchCount.toLocaleString() + ' matching questions.'}</p>
                 </div>
               </CardContent>
             </Card>
-          </div>
+          </fieldset>
 
           {/* Right sidebar — live counter */}
           <div>
@@ -230,16 +322,17 @@ export default function CustomTestBuilderPage() {
               <CardContent className="pt-6 text-center">
                 <div className="text-xs uppercase text-muted-foreground">Matching questions</div>
                 <div className="text-5xl font-bold my-2">
-                  {matchLoading ? <Loader2 className="h-8 w-8 mx-auto animate-spin text-muted-foreground"/> : matchCount.toLocaleString()}
+                  {matchLoading ? <Loader2 className="h-8 w-8 mx-auto animate-spin text-muted-foreground"/> : matchError ? '—' : matchCount.toLocaleString()}
                 </div>
-                <div className="text-sm text-muted-foreground mb-4">Building a <strong>{Math.min(count, matchCount) || count}-question</strong> test · {Math.min(count, matchCount) * 2 || count * 2} marks · no negative marking</div>
+                <div className="text-sm text-muted-foreground mb-4">{matchLoading ? 'Calculating matching questions…' : matchError ? 'Matching count unavailable' : <>Building a <strong>{buildCount}-question</strong> test · {buildCount * 2} marks · no negative marking</>}</div>
                 <Button className="w-full gap-2" onClick={build} disabled={!canBuild}>
                   {creating ? <Loader2 className="h-4 w-4 animate-spin"/> : <PlayCircle className="h-4 w-4"/>}
                   Build &amp; start
                 </Button>
-                {matchCount === 0 && !matchLoading && (
+                {matchCount === 0 && !matchLoading && !matchError && (
                   <p className="text-xs text-muted-foreground mt-2">Widen your filters — no questions match.</p>
                 )}
+                {matchError && <Alert variant="destructive" className="mt-3 text-left"><AlertDescription>{matchError} <button type="button" className="underline" onClick={()=>setMatchRetry(v=>v+1)}>Retry matching count</button></AlertDescription></Alert>}
                 {error && <Alert variant="destructive" className="mt-3 text-left"><AlertDescription>{error}</AlertDescription></Alert>}
               </CardContent>
             </Card>

@@ -97,6 +97,26 @@ class Handler(BaseHTTPRequestHandler):
      for s in DB['subscriptions']:
       if s['user_id']==U:s['cancel_at_period_end']=True
     return self.send(data={'ok':True})
+   if p.path=='/fixture/paper-range':
+    with lock:
+     ids=[str(uuid.UUID(int=80000+i)) for i in range(4)]
+     for i,(year,session) in enumerate([(2015,'DEC'),(2020,'June'),(2025,'January'),(2018,'June')]):
+      DB['exams'].append({'id':ids[i],'year':year,'session':session,'exam_date':'2020-09-25' if i==1 else None})
+      if i<3:
+       DB['tests'].append({'id':str(uuid.UUID(int=81000+i)),'exam_id':ids[i],'test_id':f'fixture_{year}','title':f'{session} {year} — Paper II','status':'published','created_at':now(),'created_by':None,'is_user_generated':False,'test_type':'previous_year','is_premium':False,'total_questions':[500,2000,750][i],'duration_minutes':30,'marks_per_question':2})
+     topic=str(uuid.UUID(int=82000))
+     DB['topics'].append({'id':topic,'unit_id':unit,'name':'Fixture topic'})
+     for i,q in enumerate(Q):
+      q['exam_id']=ids[0] if i<500 else ids[1] if i<2500 else ids[2] if i<3250 else None
+      if q['unit_id']==unit:q['topic_id']=topic
+      q['difficulty']='easy' if i%2==0 else 'medium'
+     return self.send(data={'expected_combined':sum(q['exam_id']==ids[1] and q['unit_id']==unit and q['topic_id']==topic and q['difficulty']=='easy' for q in Q)})
+   if p.path=='/fixture/paper-range-report':
+    with lock:
+     t=next(t for t in reversed(DB['tests']) if t['is_user_generated'])
+     members=[r for r in DB['test_questions'] if r['test_id']==t['id']]
+     rows=[QMAP[r['question_id']] for r in members]
+     return self.send(data={'title':t['title'],'range':t.get('paper_range'),'count':len(rows),'unique':len({q['id'] for q in rows}),'exam_ids':sorted({q['exam_id'] for q in rows if q.get('exam_id')}),'expected_exam_id':str(uuid.UUID(int=80001))})
    if p.path=='/fixture/dashboard-management':
     with lock:
      other='10000000-0000-0000-0000-000000000002'
@@ -129,6 +149,8 @@ class Handler(BaseHTTPRequestHandler):
    with lock:
     rows=DB.setdefault(table,[]);matched=[r for r in rows if match(r,args)]
     if method in ('GET','HEAD'):
+     if table=='questions' and method=='HEAD' and failures.get('count'):
+      return self.send(500,{'message':'fixture count failure'})
      if table=='subscriptions' and failures.get('subscription'):
       return self.send(500,{'message':'fixture subscription read failed'})
      order=args.get('order',[''])[0]
