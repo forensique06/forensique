@@ -142,6 +142,29 @@ class Handler(BaseHTTPRequestHandler):
      for i,title,year,owner,is_custom in [(1,'Public 2025',2025,None,False),(2,'Public 2024',2024,None,False),(3,'Unit 1 · 20 Q',None,U,True),(4,'Other user custom',None,'10000000-0000-0000-0000-000000000002',True)]:
       DB['tests'].append({'id':str(uuid.UUID(int=i+50000)),'title':title,'year':year,'exam_year':year,'status':'published','created_at':'2024-01-01T00:00:00Z','created_by':owner,'is_user_generated':is_custom,'test_type':'custom' if is_custom else 'previous_year','is_premium':False,'total_questions':20,'duration_minutes':20})
     return self.send(data={'ok':True})
+   if p.path=='/fixture/engine':
+    with lock:
+     years=[2025,2015,2020];ids=[str(uuid.UUID(int=83000+i)) for i in range(3)]
+     DB['exams'].extend({'id':id,'year':year,'session':'June'} for id,year in zip(ids,years))
+     for i,q in enumerate(Q[:1100]):q['exam_id']=ids[i%3]
+     Q[1]['content_format']='arrangement';Q[2]['content_format']='statement_based';Q[3]['content_format']='match_following'
+     Q[2]['is_negative_framing']=True
+     for i,q in enumerate(Q[:4]):
+      DB['question_options'].extend({'id':q['id']+'-'+o.lower(),'question_id':q['id'],'option_id':o,'option_text':'Option '+o,'sort_order':j} for j,o in enumerate(['C','D'],3))
+     DB['question_statements'].extend({'id':'stmt'+str(j),'question_id':Q[2]['id'],'label':str(j),'text':'Statement '+str(j),'sort_order':j} for j in range(1,3))
+     DB['question_match_items'].extend({'id':'item'+side+str(j),'question_id':Q[3]['id'],'label':str(j),'text':side+' item '+str(j),'side':side,'sort_order':j} for side in ['left','right'] for j in range(1,3))
+     passage_id=str(uuid.UUID(int=83010))
+     Q[4]['passage_id']=passage_id;DB['passages'].append({'id':passage_id,'passage_label':'Read the passage','passage_text':'Synthetic passage for rendering.'})
+     testid=str(uuid.UUID(int=83100))
+     DB['tests'].append({'id':testid,'title':'All units · 1100 Q','is_user_generated':True,'created_by':U,'status':'published','test_type':'custom','is_premium':False,'total_questions':1100,'duration_minutes':1100,'marks_per_question':2,'negative_marking':False,'created_at':now(),'paper_range':{'mode':'year','from':2015,'to':2025}})
+     DB['test_questions'].extend({'test_id':testid,'question_id':q['id'],'sequence_number':i+1} for i,q in enumerate(Q[:1100]))
+     return self.send(data={'test_id':testid})
+   if p.path=='/fixture/response-report':
+    with lock:
+     a=DB['test_attempts'][-1]
+     members=sorted([r for r in DB['test_questions'] if r['test_id']==a['test_id']],key=lambda r:r['sequence_number'])
+     resp={r['question_id']:r for r in DB['attempt_responses'] if r['attempt_id']==a['id']}
+     return self.send(data={'attempt_status':a['status'],'started_at':a['started_at'],'responses':[{'sequence':r['sequence_number'],'status':resp[r['question_id']]['status'],'selected':resp[r['question_id']]['selected_option_id'],'year':next((e['year'] for e in DB['exams'] if e['id']==QMAP[r['question_id']].get('exam_id')),None)} for r in members]})
    if p.path=='/fixture/check':
     return self.send(data={**{k:len(v) for k,v in DB.items()},'attempt_statuses':[a['status'] for a in DB['test_attempts']]})
    if not p.path.startswith('/rest/v1/'):return self.send(404,{'error':'unknown route'})
@@ -205,6 +228,8 @@ class Handler(BaseHTTPRequestHandler):
       return self.send(201,added[0] if 'vnd.pgrst.object' in self.headers.get('Accept','') else added)
      return self.send(201)
     if method=='PATCH':
+     if table=='attempt_responses' and failures.get('save'):
+      return self.send(503,{'message':'fixture save connection failure'})
      for r in matched:r.update(payload)
      if 'return=representation' in self.headers.get('Prefer',''):
       return self.send(data=matched[0] if matched and 'vnd.pgrst.object' in self.headers.get('Accept','') else matched)

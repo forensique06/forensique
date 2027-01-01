@@ -1,0 +1,147 @@
+"""Browser regressions for large-attempt UX and offline recovery, using an isolated fixture."""
+import json,os,re,urllib.request
+from playwright.sync_api import sync_playwright,expect
+BASE='http://127.0.0.1:3000'
+def fixture(path,body=None):
+ r=urllib.request.Request('http://127.0.0.1:54321/fixture/'+path,data=json.dumps(body).encode() if body is not None else None,headers={'Content-Type':'application/json'})
+ return json.load(urllib.request.urlopen(r))
+def report():return fixture('response-report')
+def response(n):return report()['responses'][n-1]
+def question(page,n):expect(page.get_by_text(f'Question {n} of 1100',exact=True)).to_be_visible(timeout=30000)
+def jump(page,n,scope=None):
+ scope=scope or page
+ scope.get_by_role('textbox',name='Jump to question').fill(str(n))
+ scope.get_by_role('button',name='Go',exact=True).click()
+def option(page,label):return page.get_by_role('button',name=re.compile('Option '+label))
+with sync_playwright() as p:
+ browser=p.chromium.launch(executable_path=os.environ.get('CHROMIUM_EXECUTABLE') or None,headless=True,args=['--no-sandbox','--disable-dev-shm-usage'])
+ context=browser.new_context(viewport={'width':1440,'height':900})
+ page=context.new_page();errors=[]
+ page.on('pageerror',lambda e:errors.append(str(e)))
+ page.on('dialog',lambda d:d.accept())
+ fixture('engine')
+ page.goto(BASE+'/auth')
+ page.locator('#email').fill('fixture@example.invalid')
+ page.locator('#password').fill('local-only-password')
+ page.locator('form').get_by_role('button',name='Sign in',exact=True).click()
+ page.wait_for_url('**/dashboard',timeout=20000)
+ page.get_by_role('region',name='My custom tests').get_by_role('button',name='Start attempt').click()
+ page.wait_for_url('**/attempt/**',timeout=30000)
+ url=page.url;question(page,1);started=report()['started_at']
+ expect(page.get_by_label('Question year: 2025')).to_be_visible()
+ expect(page.get_by_text('plain',exact=True)).to_have_count(0)
+ expect(page.get_by_role('timer')).to_have_text(re.compile(r'18:\d{2}:\d{2}'))
+ expect(page.get_by_text('2015 – 2025',exact=True)).to_be_visible()
+ expect(page.get_by_role('progressbar')).to_have_attribute('aria-valuenow','0')
+ expect(page.get_by_role('button',name=re.compile(r'^Question \d+:'))).to_have_count(50)
+ # Year labels and real formatting, answer keyboard without submitting.
+ page.keyboard.press('c');expect(option(page,'C')).to_have_attribute('aria-pressed','true')
+ page.keyboard.press('Delete');expect(option(page,'C')).to_have_attribute('aria-pressed','false')
+ page.keyboard.press('1');expect(option(page,'A')).to_have_attribute('aria-pressed','true')
+ page.keyboard.press('m');question(page,2)
+ expect(page.get_by_text('Arrangement',exact=True)).to_be_visible()
+ expect(page.get_by_label('Question year: 2015')).to_be_visible()
+ expect(page.get_by_role('progressbar')).to_have_attribute('aria-valuenow','1')
+ marked_cell=page.get_by_role('button',name='Question 1: Answered & marked')
+ expect(marked_cell).to_be_visible()
+ # Prevent purged Tailwind status classes yielding white text on white cells.
+ assert marked_cell.evaluate("el=>getComputedStyle(el).backgroundColor") not in ('rgba(0, 0, 0, 0)','rgb(255, 255, 255)'),marked_cell.evaluate("el=>getComputedStyle(el).backgroundColor")
+ not_answered=page.get_by_role('button',name='Question 2: Not answered')
+ expect(not_answered).to_be_visible()
+ assert not_answered.evaluate("el=>getComputedStyle(el).backgroundColor") not in ('rgba(0, 0, 0, 0)','rgb(255, 255, 255)')
+ expect(page.get_by_text('All changes saved',exact=True)).to_be_visible(timeout=15000)
+ assert response(1)['status']=='answered_and_marked' and response(1)['selected']=='A'
+ # Group browsing doesn't navigate the question; filters and validation.
+ page.get_by_label('Question group',exact=True).select_option('21')
+ expect(page.get_by_role('button',name='Question 1100: Not visited')).to_be_visible()
+ question(page,2)
+ page.get_by_role('button',name=re.compile(r'^Answered & marked')).click()
+ expect(page.get_by_text('No questions of this status in this group.')).to_be_visible()
+ page.get_by_role('button',name='Show all').click()
+ jump(page,1101);expect(page.get_by_text('Enter a number from 1 to 1100.')).to_be_visible()
+ jump(page,3);question(page,3)
+ expect(page.get_by_text('Statement Based',exact=True)).to_be_visible()
+ expect(page.get_by_text('Negative framing',exact=True)).to_be_visible()
+ expect(page.get_by_text('Statement 1',exact=False)).to_be_visible()
+ page.get_by_role('button',name='Mark for review & next').click();question(page,4)
+ expect(page.get_by_text('Match the Following',exact=True)).to_be_visible()
+ expect(page.get_by_text('List-I',exact=True)).to_be_visible()
+ expect(page.get_by_text('List-II',exact=True)).to_be_visible()
+ page.get_by_role('button',name='Next marked').click();question(page,1)
+ page.get_by_role('button',name='Next unanswered').click();question(page,2)
+ jump(page,5);question(page,5)
+ expect(page.get_by_text('Synthetic passage for rendering.')).to_be_visible()
+ option(page,'A').click()
+ expect(page.get_by_text('All changes saved',exact=True)).to_be_visible(timeout=15000)
+ # Inject actual failed saves, block submission, reload and recover the unsent answer.
+ jump(page,1000);question(page,1000)
+ fixture('fail',{'save':True})
+ option(page,'B').click()
+ expect(page.get_by_text('Saving failed · retrying',exact=True)).to_be_visible(timeout=15000)
+ page.get_by_role('button',name='Submit test').click()
+ dialog=page.get_by_role('dialog')
+ expect(dialog.get_by_text('You have 1,097 unanswered questions.')).to_be_visible()
+ dialog.get_by_role('button',name='Confirm submission').click()
+ expect(page.get_by_text('Submission failed:',exact=False)).to_be_visible(timeout=15000)
+ assert report()['attempt_status']=='in_progress' and response(1000)['selected'] is None
+ page.reload();question(page,1000)
+ expect(option(page,'B')).to_have_attribute('aria-pressed','true')
+ expect(page.get_by_text('Saving failed · retrying',exact=True)).to_be_visible(timeout=15000)
+ page.get_by_role('button',name='Save & exit').click()
+ dialog=page.get_by_role('dialog')
+ expect(dialog.get_by_text('The test timer continues running',exact=False)).to_be_visible()
+ dialog.get_by_role('button',name='Save & exit').click()
+ expect(dialog.get_by_text('Unable to save all responses:',exact=False)).to_be_visible(timeout=15000)
+ dialog.get_by_role('button',name='Continue test').click()
+ fixture('fail',{'save':False})
+ # No manual retry: the background queue must recover on its own.
+ expect(page.get_by_text('All changes saved',exact=True)).to_be_visible(timeout=20000)
+ assert response(1000)['selected']=='B'
+ # Actual offline/online browser event, same-page answer recovery.
+ jump(page,1100);question(page,1100)
+ context.set_offline(True)
+ option(page,'A').click()
+ expect(page.get_by_text('Connection lost',exact=True)).to_be_visible()
+ context.set_offline(False)
+ expect(page.get_by_text('All changes saved',exact=True)).to_be_visible(timeout=20000)
+ assert response(1100)['selected']=='A'
+ page.get_by_role('button',name='Save & exit').click()
+ page.get_by_role('dialog').get_by_role('button',name='Save & exit').click()
+ page.wait_for_url('**/dashboard',timeout=30000)
+ assert report()['attempt_status']=='in_progress' and report()['started_at']==started
+ page.get_by_role('link',name='Resume').click()
+ page.wait_for_url(url,timeout=30000);question(page,1100)
+ expect(option(page,'A')).to_have_attribute('aria-pressed','true')
+ expect(page.get_by_role('progressbar')).to_have_attribute('aria-valuenow','4')
+ # Desktop and mobile visual artifacts (synthetic data only).
+ jump(page,1);question(page,1)
+ page.screenshot(path='/tmp/forensique-test-engine-desktop.png',animations='disabled',full_page=True)
+ for w in (320,390,640,768):
+  page.set_viewport_size({'width':w,'height':844})
+  assert page.evaluate('document.documentElement.scrollWidth <= innerWidth+1'),w
+  page.get_by_role('button',name='Open question palette').click()
+  sheet=page.get_by_role('dialog')
+  expect(sheet.get_by_role('button',name=re.compile(r'^Question \d+:'))).to_have_count(50)
+  if w==390:page.screenshot(path='/tmp/forensique-test-engine-mobile-palette.png',animations='disabled')
+  jump(page,1100,sheet);question(page,1100)
+  expect(sheet).not_to_be_visible()
+  if w==390:page.screenshot(path='/tmp/forensique-test-engine-mobile.png',animations='disabled')
+  page.get_by_role('button',name='Open question palette').click()
+  jump(page,1,page.get_by_role('dialog'));question(page,1)
+ page.set_viewport_size({'width':1440,'height':900})
+ page.get_by_role('button',name='Submit test').click()
+ dialog=page.get_by_role('dialog')
+ expect(dialog.get_by_text('You have 1,096 unanswered questions.')).to_be_visible()
+ expect(dialog.get_by_text('1 answered and marked for review are included',exact=False)).to_be_visible()
+ page.screenshot(path='/tmp/forensique-test-engine-submit.png',animations='disabled')
+ dialog.get_by_role('button',name='Continue test').click();question(page,1)
+ page.get_by_role('button',name='Submit test').click()
+ page.get_by_role('dialog').get_by_role('button',name='Confirm submission').click()
+ page.wait_for_url('**/results/**',timeout=30000)
+ expect(page.get_by_role('button',name='Correct (3)',exact=True)).to_be_visible(timeout=30000)
+ expect(page.get_by_role('button',name='Incorrect (1)',exact=True)).to_be_visible()
+ assert report()['attempt_status']=='submitted'
+ assert page.evaluate("Object.keys(localStorage).filter(k=>k.startsWith('forensique:attempt:v1:')).length")==0
+ assert not errors,errors
+ print('PASS 1,100-question engine: timer, range/year tags, readable types, options/keyboard, grouped palette/jump/status filters, answer counts, failed save and reload, automatic retries, offline/online, save & exit/resume, desktop and three mobile widths, submission summary and scoring.',flush=True)
+ browser.close()
