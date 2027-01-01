@@ -5,6 +5,7 @@ import vm from 'node:vm'
 import { fetchAllRows, requireRows, writeBatches, chooseRandomIds, assertCompleteTest } from '../lib/tests/pagination.mjs'
 import { loadTestManifest, loadQuestionContent, loadAttemptResponses, loadAnalyticsResponses, createQuestionPageCache, remainingSeconds, validateManifestResponses, ATTEMPT_PAGE_SIZE, REVIEW_PAGE_SIZE } from '../lib/tests/load-test.mjs'
 import { customTestScope, customTestTitle } from '../lib/tests/custom-test-title.mjs'
+import { parseCustomFilters, loadPaperCatalogue, resolveExamIds, countMatchingQuestions, loadMatchingQuestions } from '../lib/tests/custom-test-pool.mjs'
 import { splitDashboardTests, isOwnCustomTest } from '../lib/tests/dashboard-tests.mjs'
 import { createResponseSaver } from '../lib/tests/response-saver.mjs'
 
@@ -28,7 +29,7 @@ function mockDb(cap=137) {
     tables,calls,failure,auth: {getUser: async token => token==='valid' ? {data:{user}} : {error:{message:'bad token'}}},
     from(table) {
       let filters=[], sort=[], operation='read', values, ignoreDuplicates=false, selection='*'
-      let offset=0, end=Infinity, single=false
+      let offset=0, end=Infinity, single=false, head=false
       const run=()=> {
         calls.push({table,operation,offset,end,selection})
         if (failure[table]?.({operation,offset,values})) return {data:null,error:{message:'injected failure'}}
@@ -53,6 +54,7 @@ function mockDb(cap=137) {
           return {data:null,error:null}
         }
         matching=matching.sort((a,b)=>{for(const k of sort){if(a[k]<b[k])return -1;if(a[k]>b[k])return 1}return 0})
+        if(head)return {data:null,count:matching.length,error:null}
         if(single)return {data:matching[0]||null,error:null}
         const data=matching.slice(offset,Math.min(end+1,offset+cap)).map(row=>{
           if(table==='attempt_responses'&&selection.includes('test_attempts!inner')) return {...row,questions:bank.find(q=>q.id===row.question_id)}
@@ -61,7 +63,7 @@ function mockDb(cap=137) {
         return {data,error:null}
       }
       const builder={
-        select(str){selection=str;return this},eq(k,v){filters.push(r=>k.startsWith('test_attempts.') ? tables.test_attempts.find(a=>a.id===r.attempt_id)?.[k.split('.')[1]]===v : r[k]===v);return this},neq(k,v){filters.push(r=>k.startsWith('test_attempts.') ? tables.test_attempts.find(a=>a.id===r.attempt_id)?.[k.split('.')[1]]!==v : r[k]!==v);return this},in(k,v){filters.push(r=>v.includes(r[k]));return this},
+        select(str,opts){selection=str;head=!!opts?.head;return this},eq(k,v){filters.push(r=>k.startsWith('test_attempts.') ? tables.test_attempts.find(a=>a.id===r.attempt_id)?.[k.split('.')[1]]===v : r[k]===v);return this},neq(k,v){filters.push(r=>k.startsWith('test_attempts.') ? tables.test_attempts.find(a=>a.id===r.attempt_id)?.[k.split('.')[1]]!==v : r[k]!==v);return this},in(k,v){filters.push(r=>v.includes(r[k]));return this},
         order(k){sort.push(k);return this},range(a,b){offset=a;end=b;return this},
         insert(v){operation='insert';values=v;return this},upsert(v,o){operation='upsert';values=v;ignoreDuplicates=o.ignoreDuplicates;return this},
         delete(){operation='delete';return this},single(){single=true;return this},maybeSingle(){single=true;return this},
@@ -78,10 +80,10 @@ function handlers(db, entitled=true){
   const code=source.slice(start,end)
   // Exercise the actual production handlers with an isolated in-memory PostgREST mock.
   const context={getUserFromRequest:async req => req.headers.get('authorization')==='Bearer valid'?user:null,
-    getSupabaseAdmin:()=>db,getTestEntitlement:async()=>({allowed:entitled}),fetchAllRows,writeBatches,chooseRandomIds,customTestScope,customTestTitle,
+    getSupabaseAdmin:()=>db,getTestEntitlement:async()=>({allowed:entitled}),fetchAllRows,writeBatches,chooseRandomIds,customTestScope,customTestTitle,parseCustomFilters,loadPaperCatalogue,resolveExamIds,countMatchingQuestions,loadMatchingQuestions,
     NextResponse:{json:(body,{status=200}={})=>({status,body})},Date,Math,Number}
   vm.createContext(context)
-  return vm.runInContext(code+'\n;({handleCreateAttempt,handleCustomTestCreate})',context)
+  return vm.runInContext(code+'\n;({handleCreateAttempt,handleCustomTestCreate,handleCustomTestCount,handleCustomTestPapers})',context)
 }
 function req(body, token='valid'){return {headers:new Headers({authorization:'Bearer '+token}),json:async()=>body}}
 test('pagination reads every row despite a lower API cap, including final row', async()=>{
@@ -254,4 +256,41 @@ test('dashboard keeps public exam order, shows only own published custom tests n
   assert.equal(isOwnCustomTest(newest,'other'),false)
   assert.deepEqual(splitDashboardTests(input,null).myCustomTests,[])
   assert.deepEqual(splitDashboardTests([],'me'),{availableTests:[],myCustomTests:[]})
+})
+
+
+test('paper-range count and creation agree over the complete pool, persist the selected range, and fail closed',async()=>{
+  const db=mockDb(97)
+  db.tables.exams=[{id:'e2015',year:2015,session:'DEC'},{id:'e2020',year:2020,session:'June',exam_date:'2020-09-25'},{id:'e2025',year:2025,session:'January'},{id:'empty',year:2018,session:'June'}]
+  db.tables.tests=[...db.tables.exams.slice(0,3).map((e,i)=>({id:'paper'+i,exam_id:e.id,is_user_generated:false,test_type:'previous_year',status:'published'})),{id:'draftpaper',exam_id:'empty',is_user_generated:false,test_type:'previous_year',status:'draft'}]
+  db.tables.questions=db.tables.questions.map((q,i)=>({...q,exam_id:i<500?'e2015':i<2500?'e2020':i<3250?'e2025':null}))
+  const h=handlers(db)
+  const papers=await h.handleCustomTestPapers(req({}))
+  assert.equal(papers.status,200);assert.deepEqual(papers.body.sessions.map(s=>s.key),['2015-12','2020-06','2025-01'])
+  assert.ok(papers.body.sessions.every(s=>!('examIds' in s)))
+  for (const paper_range of [{mode:'all'},{mode:'year',from:2020,to:2025},{mode:'session',from:'2020-06',to:'2020-06'}]) {
+    const body={paper_range,count:5000}
+    const expected=paper_range.mode==='all'?3275:paper_range.mode==='year'?2750:2000
+    const preview=await h.handleCustomTestCount(req(body));assert.equal(preview.status,200);assert.equal(preview.body.count,expected)
+    const create=await h.handleCustomTestCreate(req(body));assert.equal(create.status,200);assert.equal(create.body.total,expected)
+    const saved=db.tables.tests.find(t=>t.id===create.body.test_uuid);assert.deepEqual(saved.paper_range,paper_range)
+    const members=db.tables.test_questions.filter(r=>r.test_id===saved.id)
+    assert.equal(members.length,expected);assert.equal(new Set(members.map(r=>r.question_id)).size,expected)
+    if(paper_range.mode==='session')assert.ok(members.every(r=>db.tables.questions.find(q=>q.id===r.question_id).exam_id==='e2020'))
+  }
+  const combined={paper_range:{mode:'year',from:2020,to:2025},unit_ids:['u1'],topic_ids:['t1'],difficulties:['easy'],count:5000}
+  const preview=await h.handleCustomTestCount(req(combined));assert.equal(preview.body.count,50)
+  const actual=await h.handleCustomTestCreate(req(combined));assert.equal(actual.body.total,50)
+  const before=db.tables.tests.length
+  for(const paper_range of [{mode:'year',from:2025,to:2020},{mode:'session',from:'2018-06',to:'2025-01'},{mode:'week'},{mode:'session',from:'2020-13',to:'2025-01'}]){
+    assert.equal((await h.handleCustomTestCount(req({paper_range}))).status,400)
+    assert.equal((await h.handleCustomTestCreate(req({paper_range,count:100}))).status,400)
+  }
+  assert.equal(db.tables.tests.length,before)
+  assert.equal((await handlers(db,false).handleCustomTestPapers(req({}))).status,403)
+  assert.equal((await handlers(db,false).handleCustomTestCount(req({}))).status,403)
+  assert.equal((await h.handleCustomTestCount(req({},'invalid'))).status,401)
+  db.failure.exams=()=>true
+  assert.equal((await h.handleCustomTestCreate(req({paper_range:{mode:'year',from:2020,to:2025},count:10}))).status,500)
+  assert.equal(db.tables.tests.length,before)
 })

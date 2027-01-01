@@ -7,6 +7,7 @@ import { getSupabaseBrowser } from "@/lib/supabase/browser";
 import { fetchAllRows } from "@/lib/tests/pagination.mjs";
 import { isOwnCustomTest, splitDashboardTests } from "@/lib/tests/dashboard-tests.mjs";
 import { getCurrentSubscription } from "@/lib/subscriptions/presentation.mjs";
+import { paperRangeLabel } from "@/lib/tests/paper-range.mjs";
 import PerformanceOverview from "@/components/performance-overview";
 import { useDashboardInsights } from "@/hooks/use-dashboard-insights";
 import { customAttemptStats, examDate, filterOfficial, filterCustom, isCompleted, MONTHS, validateRename } from "@/lib/dashboard/presentation.mjs";
@@ -220,7 +221,7 @@ function DashboardInner() {
             fetchAllRows(() => supabase
               .from("tests")
               .select(
-                "id, test_id, title, test_type, total_questions, duration_minutes, marks_per_question, is_premium, is_user_generated, created_by, status, created_at",
+                "id, test_id, title, test_type, total_questions, duration_minutes, marks_per_question, is_premium, is_user_generated, created_by, status, created_at, paper_range",
               )
               .eq("status", "published")
               .or(`is_user_generated.eq.false,created_by.eq.${user.id}`)
@@ -459,6 +460,7 @@ function DashboardInner() {
               </CardDescription>
               {ownCustomTest && <div className="mt-2 space-y-1 text-xs text-muted-foreground">
                 <p>Created {formatAttemptDate(test.created_at).date || "—"}</p>
+                {paperRangeLabel(test.paper_range) && <p className="flex items-center gap-1.5"><CalendarDays className="h-3.5 w-3.5 shrink-0" aria-hidden="true"/><span>{paperRangeLabel(test.paper_range)}</span></p>}
                 {insights && <p>{(insights.units || []).filter(u => insights.customUnits[test.id]?.includes(u.id)).map(u => u.name).join(", ") || "Units unavailable"}</p>}
                 <p>{attemptsError ? "Attempt history unavailable" : `Completed attempts: ${stats.get(test.id)?.count || 0} · Best score: ${stats.get(test.id)?.best == null ? "—" : stats.get(test.id).best + " / " + (test.total_questions * (test.marks_per_question ?? 2))}`}</p>
               </div>}

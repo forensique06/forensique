@@ -6,6 +6,7 @@ import { getTestEntitlement } from "@/lib/auth/entitlements";
 import { fetchAllRows, writeBatches, chooseRandomIds } from "@/lib/tests/pagination.mjs";
 import { customTestScope, customTestTitle } from "@/lib/tests/custom-test-title.mjs";
 import { importedTestTitle } from "@/lib/tests/regular-test-title.mjs";
+import { parseCustomFilters, loadPaperCatalogue, resolveExamIds, countMatchingQuestions, loadMatchingQuestions } from "@/lib/tests/custom-test-pool.mjs";
 
 // Extract Supabase user from Bearer token
 async function getUserFromRequest(request) {
@@ -2185,6 +2186,45 @@ async function handleSubmitAttempt(request) {
 // POST /api/custom-test/create
 // ----------------------------------------------------------------------------
 
+async function handleCustomTestPapers(request) {
+  const user = await getUserFromRequest(request);
+  if (!user) return NextResponse.json({ error: "Not authenticated" }, { status: 401 });
+  try {
+    const entitlement = await getTestEntitlement(user.id, "custom");
+    if (!entitlement?.allowed) return NextResponse.json({ error: entitlement?.reason || "An active Test Series subscription is required." }, { status: 403 });
+    const catalogue = await loadPaperCatalogue(getSupabaseAdmin());
+    return NextResponse.json({ sessions: catalogue.map(({ examIds, ...session }) => session) },
+      { headers: { "Cache-Control": "private, no-store" } });
+  } catch (error) {
+    console.error("Unable to load paper catalogue", error);
+    return NextResponse.json({ error: "Unable to load paper ranges. Please try again." }, { status: 500 });
+  }
+}
+
+async function handleCustomTestCount(request) {
+  const user = await getUserFromRequest(request);
+  if (!user) return NextResponse.json({ error: "Not authenticated" }, { status: 401 });
+  let filters;
+  try { filters = parseCustomFilters(await request.json()); }
+  catch (error) { return NextResponse.json({ error: error.message || "Invalid filters." }, { status: 400 }); }
+  try {
+    const entitlement = await getTestEntitlement(user.id, "custom");
+    if (!entitlement?.allowed) return NextResponse.json({ error: entitlement?.reason || "An active Test Series subscription is required." }, { status: 403 });
+    const admin = getSupabaseAdmin();
+    let examIds;
+    try { examIds = await resolveExamIds(admin, filters.paper_range); }
+    catch (error) {
+      if (typeof error?.message === "string" && error.message.startsWith("The selected paper range")) return NextResponse.json({ error: error.message }, { status: 400 });
+      throw error;
+    }
+    const count = await countMatchingQuestions(admin, filters, examIds);
+    return NextResponse.json({ count }, { headers: { "Cache-Control": "private, no-store" } });
+  } catch (error) {
+    console.error("Unable to count custom questions", error);
+    return NextResponse.json({ error: "Unable to count matching questions. Please try again." }, { status: 500 });
+  }
+}
+
 async function handleCustomTestCreate(request) {
   const user = await getUserFromRequest(request);
 
@@ -2205,33 +2245,11 @@ async function handleCustomTestCreate(request) {
     );
   }
 
-  const {
-    unit_ids = [],
-    topic_ids = [],
-    difficulties = [],
-    count = 20,
-  } = body || {};
-
-  if (!Array.isArray(unit_ids) || unit_ids.some(id => typeof id !== "string" || !id.trim())) {
-    return NextResponse.json(
-      { error: "unit_ids must be an array of unit IDs." },
-      { status: 400 },
-    );
-  }
-
-  if (!Array.isArray(topic_ids)) {
-    return NextResponse.json(
-      { error: "topic_ids must be an array." },
-      { status: 400 },
-    );
-  }
-
-  if (!Array.isArray(difficulties)) {
-    return NextResponse.json(
-      { error: "difficulties must be an array." },
-      { status: 400 },
-    );
-  }
+  let filters;
+  try { filters = parseCustomFilters(body || {}); }
+  catch (error) { return NextResponse.json({ error: error.message }, { status: 400 }); }
+  const { unit_ids, paper_range } = filters;
+  const { count = 20 } = body || {};
 
   const requestedCount = Number(count);
 
@@ -2285,13 +2303,14 @@ async function handleCustomTestCreate(request) {
   // Build the matching question pool.
   // --------------------------------------------------------------------------
 
-  const { data: pool, error: poolError } = await fetchAllRows(() => {
-    let query = admin.from("questions").select("id").eq("status", "published");
-    if (selectedUnitIds.length) query = query.in("unit_id", selectedUnitIds);
-    if (topic_ids.length) query = query.in("topic_id", topic_ids);
-    if (difficulties.length && difficulties.length < 3) query = query.in("difficulty", difficulties);
-    return query.order("id");
-  });
+  let examIds;
+  try { examIds = await resolveExamIds(admin, paper_range); }
+  catch (error) {
+    if (typeof error?.message === "string" && error.message.startsWith("The selected paper range")) return NextResponse.json({ error: error.message }, { status: 400 });
+    console.error("Unable to resolve paper range", error);
+    return NextResponse.json({ error: "Unable to load paper ranges. Please try again." }, { status: 500 });
+  }
+  const { data: pool, error: poolError } = await loadMatchingQuestions(admin, filters, examIds);
 
   if (poolError) {
     return NextResponse.json(
@@ -2337,6 +2356,8 @@ async function handleCustomTestCreate(request) {
 
       title:
         customTestTitle(scope, chosen.length),
+
+      paper_range,
 
       test_type:
         "custom",
@@ -4895,6 +4916,9 @@ async function dispatch(
       request,
     );
   }
+
+  if (method === "GET" && path === "/custom-test/papers") return handleCustomTestPapers(request);
+  if (method === "POST" && path === "/custom-test/count") return handleCustomTestCount(request);
 
   if (
     method === "POST" &&
