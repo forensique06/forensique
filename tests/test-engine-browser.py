@@ -138,6 +138,7 @@ with sync_playwright() as p:
  page.get_by_role('button',name='Submit test').click()
  page.get_by_role('dialog').get_by_role('button',name='Confirm submission').click()
  page.wait_for_url('**/results/**',timeout=30000)
+ page.get_by_role('tab',name='Question review').click()
  expect(page.get_by_role('button',name='Correct (3)',exact=True)).to_be_visible(timeout=30000)
  expect(page.get_by_role('button',name='Incorrect (1)',exact=True)).to_be_visible()
  assert report()['attempt_status']=='submitted'

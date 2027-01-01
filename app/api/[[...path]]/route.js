@@ -5,6 +5,7 @@ import { getSupabaseAdmin } from "@/lib/supabase/admin";
 import { getTestEntitlement } from "@/lib/auth/entitlements";
 import { fetchAllRows, writeBatches, chooseRandomIds } from "@/lib/tests/pagination.mjs";
 import { customTestScope, customTestTitle } from "@/lib/tests/custom-test-title.mjs";
+import { createIncorrectPractice, PracticeError } from "@/lib/tests/incorrect-practice.mjs";
 import { importedTestTitle } from "@/lib/tests/regular-test-title.mjs";
 import { parseCustomFilters, loadPaperCatalogue, resolveExamIds, countMatchingQuestions, loadMatchingQuestions } from "@/lib/tests/custom-test-pool.mjs";
 
@@ -2448,6 +2449,28 @@ async function handleCustomTestCreate(request) {
     total:
       chosen.length,
   });
+}
+
+// ----------------------------------------------------------------------------
+// POST /api/results/incorrect-practice
+async function handleIncorrectPractice(request) {
+  const user = await getUserFromRequest(request);
+  if (!user) return NextResponse.json({ error: "Not authenticated" }, { status: 401 });
+  let body;
+  try { body = await request.json(); }
+  catch { return NextResponse.json({ error: "Invalid request body." }, { status: 400 }); }
+  try {
+    const result = await createIncorrectPractice({
+      db: getSupabaseAdmin(), userId: user.id, attemptId: body?.attempt_id,
+      expectedCount: body?.expected_count, entitlement: getTestEntitlement,
+      testKey: "REVIEW_" + crypto.randomUUID(),
+    });
+    return NextResponse.json(result, { headers: { "Cache-Control": "private, no-store" } });
+  } catch (error) {
+    if (error instanceof PracticeError) return NextResponse.json({ error: error.message }, { status: error.status });
+    console.error("Unable to create incorrect-question practice", error);
+    return NextResponse.json({ error: "Unable to create practice test. Please try again." }, { status: 500 });
+  }
 }
 
 // ----------------------------------------------------------------------------
@@ -4919,6 +4942,10 @@ async function dispatch(
 
   if (method === "GET" && path === "/custom-test/papers") return handleCustomTestPapers(request);
   if (method === "POST" && path === "/custom-test/count") return handleCustomTestCount(request);
+
+  if (method === "POST" && path === "/results/incorrect-practice") {
+    return handleIncorrectPractice(request);
+  }
 
   if (
     method === "POST" &&

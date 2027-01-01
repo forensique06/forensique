@@ -1,4 +1,4 @@
-import base64,json,time,uuid,threading
+import base64,json,time,uuid,threading,hashlib
 from http.server import ThreadingHTTPServer,BaseHTTPRequestHandler
 from urllib.parse import urlparse,parse_qs
 U='10000000-0000-0000-0000-000000000001'
@@ -67,10 +67,11 @@ class Handler(BaseHTTPRequestHandler):
      a=next(a for a in DB['test_attempts'] if a['id']==payload['p_attempt_id'])
      rows=[r for r in DB['attempt_responses'] if r['attempt_id']==a['id']]
      answer_map={r['question_id']:r['correct_option_id'] for r in DB['answers']}
-     for r in rows:r['is_correct']=None if not r.get('selected_option_id') else r['selected_option_id']==answer_map.get(r['question_id'])
+     for r in rows:r['is_correct']=True if QMAP[r['question_id']]['answer_status']=='dropped' else None if not r.get('selected_option_id') else r['selected_option_id']==answer_map.get(r['question_id'])
      n=sum(r['is_correct'] is True for r in rows);bad=sum(r['is_correct'] is False for r in rows);skip=len(rows)-n-bad
-     a.update(status='auto_submitted' if payload.get('p_auto') else 'submitted',score=n*2,correct_count=n,incorrect_count=bad,unattempted_count=skip,time_taken_seconds=10)
-    return self.send(data={'ok':True,'score':n*2,'correct':n,'incorrect':bad,'unattempted':skip})
+     test=next(t for t in DB['tests'] if t['id']==a['test_id']);marks=test.get('marks_per_question',2);score=n*marks-bad*marks/2 if test.get('negative_marking') else n*marks
+     a.update(status='auto_submitted' if payload.get('p_auto') else 'submitted',score=score,correct_count=n,incorrect_count=bad,unattempted_count=skip,time_taken_seconds=10,submitted_at=now())
+    return self.send(data={'ok':True,'score':score,'correct':n,'incorrect':bad,'unattempted':skip})
    if p.path=='/fixture/expire':
     DB['test_attempts'][-1]['started_at']='2000-01-01T00:00:00Z'
     return self.send(data={'ok':True})
@@ -142,6 +143,35 @@ class Handler(BaseHTTPRequestHandler):
      for i,title,year,owner,is_custom in [(1,'Public 2025',2025,None,False),(2,'Public 2024',2024,None,False),(3,'Unit 1 · 20 Q',None,U,True),(4,'Other user custom',None,'10000000-0000-0000-0000-000000000002',True)]:
       DB['tests'].append({'id':str(uuid.UUID(int=i+50000)),'title':title,'year':year,'exam_year':year,'status':'published','created_at':'2024-01-01T00:00:00Z','created_by':owner,'is_user_generated':is_custom,'test_type':'custom' if is_custom else 'previous_year','is_premium':False,'total_questions':20,'duration_minutes':20})
     return self.send(data={'ok':True})
+   if p.path=='/fixture/results':
+    with lock:
+     testid=str(uuid.UUID(int=84100));attemptid=str(uuid.UUID(int=84101))
+     years=[2025,2020,2015];ids=[str(uuid.UUID(int=84000+i)) for i in range(3)]
+     DB['exams'].extend({'id':id,'year':year,'session':'June'} for id,year in zip(ids,years))
+     for j,u in enumerate([unit,unit2,unit10]):
+      topic_id=str(uuid.UUID(int=84200+j))
+      DB['topics'].append({'id':topic_id,'name':'Review topic '+str(j+1),'unit_id':u})
+      for i,q in enumerate(Q[:100]):
+       q['exam_id']=ids[i%3]
+       if q['unit_id']==u:q['topic_id']=topic_id
+     Q[2]['answer_status']='dropped';DB['answers'][2]['correct_option_id']=None
+     Q[0]['explanation']='Synthetic explanation for review.'
+     Q[3]['content_format']='statement_based'
+     DB['tests'].append({'id':testid,'title':'June 2025 — Paper II','is_user_generated':False,'status':'published','test_type':'previous_year','is_premium':False,'total_questions':100,'duration_minutes':120,'marks_per_question':2,'negative_marking':False,'created_at':now()})
+     DB['test_questions'].extend({'test_id':testid,'question_id':q['id'],'sequence_number':i+1} for i,q in enumerate(Q[:100]))
+     DB['test_attempts'].append({'id':attemptid,'user_id':U,'test_id':testid,'status':'submitted','started_at':'2027-01-01T10:00:00Z','submitted_at':'2027-01-01T10:03:46Z','score':6,'correct_count':3,'incorrect_count':9,'unattempted_count':88,'time_taken_seconds':226})
+     for i,q in enumerate(Q[:100]):
+      selected=None if i==2 or i>=12 else 'A' if i in (1,4) else 'B'
+      DB['attempt_responses'].append({'attempt_id':attemptid,'question_id':q['id'],'selected_option_id':selected,'is_correct':None if i>=12 else i in (1,2,4),'status':'answered_and_marked' if i==4 else 'marked_for_review' if i==20 else 'answered' if selected else 'not_visited'})
+     return self.send(data={'attempt_id':attemptid,'test_id':testid,'token':TOKEN})
+   if p.path=='/fixture/results-report':
+    with lock:
+     aid=str(uuid.UUID(int=84101))
+     a=next(a for a in DB['test_attempts'] if a['id']==aid)
+     responses=[r for r in DB['attempt_responses'] if r['attempt_id']==aid]
+     fingerprint=hashlib.sha256(json.dumps([a,responses],sort_keys=True).encode()).hexdigest()
+     tests=[t for t in DB['tests'] if t['is_user_generated']]
+     return self.send(data={'source_fingerprint':fingerprint,'source_score':a['score'],'expected':[r['question_id'] for r in responses if r['is_correct'] is False],'custom':[{**t,'members':[r['question_id'] for r in sorted(DB['test_questions'],key=lambda r:r['sequence_number']) if r['test_id']==t['id']]} for t in tests],'attempts':len(DB['test_attempts'])})
    if p.path=='/fixture/engine':
     with lock:
      years=[2025,2015,2020];ids=[str(uuid.UUID(int=83000+i)) for i in range(3)]
@@ -204,6 +234,7 @@ class Handler(BaseHTTPRequestHandler):
       return self.send(data=data[0] if data else None,extra={'Content-Range':cr})
      return self.send(data=data,extra={'Content-Range':cr})
     if method=='POST':
+     if table=='test_questions' and failures.get('practice_membership'):return self.send(500,{'message':'fixture practice membership failure'})
      batch=payload if isinstance(payload,list) else [payload]
      added=[]
      for r in batch:
@@ -235,7 +266,9 @@ class Handler(BaseHTTPRequestHandler):
       return self.send(data=matched[0] if matched and 'vnd.pgrst.object' in self.headers.get('Accept','') else matched)
      return self.send(204)
     if method=='DELETE':
-     DB[table]=[r for r in rows if r not in matched];return self.send(204)
+     DB[table]=[r for r in rows if r not in matched]
+     if table=='tests':DB['test_questions']=[r for r in DB['test_questions'] if r['test_id'] not in {t['id'] for t in matched}]
+     return self.send(204)
   except Exception as e:
    print(e,flush=True)
    return self.send(500,{'message':str(e)})
