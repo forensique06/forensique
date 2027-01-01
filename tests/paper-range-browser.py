@@ -70,8 +70,8 @@ with sync_playwright() as p:
  assert report['range']=={'mode':'session','from':'2020-06','to':'2020-06'},report
  assert report['count']==report['unique']==2000 and report['exam_ids']==[report['expected_exam_id']],report
  page.get_by_role('button',name='Option A',exact=False).first.click()
- page.get_by_role('button',name='Submit',exact=True).click()
- page.get_by_role('button',name='Submit',exact=True).last.click()
+ page.get_by_role('button',name='Submit test',exact=True).click()
+ page.get_by_role('button',name='Confirm submission',exact=True).click()
  page.wait_for_url('**/results/**',timeout=30000)
  expect(page.get_by_role('button',name='Correct (1)',exact=True)).to_be_visible(timeout=30000)
  page.goto(BASE+'/dashboard')
