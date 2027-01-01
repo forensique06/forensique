@@ -7,6 +7,8 @@ import { loadTestManifest, loadQuestionContent, loadAttemptResponses, loadAnalyt
 import { customTestScope, customTestTitle } from '../lib/tests/custom-test-title.mjs'
 import { parseCustomFilters, loadPaperCatalogue, resolveExamIds, countMatchingQuestions, loadMatchingQuestions } from '../lib/tests/custom-test-pool.mjs'
 import { splitDashboardTests, isOwnCustomTest } from '../lib/tests/dashboard-tests.mjs'
+import { loadReviewManifest,joinReviewItems,summarizeReview,resultOutcome,recordedAccuracy,matchesRecordedScore,buildUnitPerformance,filterReview,EMPTY_REVIEW_FILTERS,reviewNavigation,timeBreakdown } from '../lib/tests/result-review.mjs'
+import { createIncorrectPractice } from '../lib/tests/incorrect-practice.mjs'
 import { createResponseSaver } from '../lib/tests/response-saver.mjs'
 
 const bank = Array.from({length: 3275}, (_, i) => ({
@@ -57,6 +59,7 @@ function mockDb(cap=137) {
         if(head)return {data:null,count:matching.length,error:null}
         if(single)return {data:matching[0]||null,error:null}
         const data=matching.slice(offset,Math.min(end+1,offset+cap)).map(row=>{
+          if(table==='test_questions'&&selection.includes('questions('))return {...row,questions:tables.questions.find(q=>q.id===row.question_id)||null}
           if(table==='attempt_responses'&&selection.includes('test_attempts!inner')) return {...row,questions:bank.find(q=>q.id===row.question_id)}
           return row
         })
@@ -293,4 +296,63 @@ test('paper-range count and creation agree over the complete pool, persist the s
   db.failure.exams=()=>true
   assert.equal((await h.handleCustomTestCreate(req({paper_range:{mode:'year',from:2020,to:2025},count:10}))).status,500)
   assert.equal(db.tables.tests.length,before)
+})
+
+
+test('review distinguishes bonus credit from actual correct answers and preserves recorded score',()=>{
+  const members=bank.slice(0,100).map((q,i)=>({...q,sequence_number:i+1,answer_status:i===2?'dropped':'valid'}))
+  const responses=members.map((q,i)=>({question_id:q.id,selected_option_id:i===2||i>=12?null:i===1||i===4?'A':'B',is_correct:i>=12?null:[1,2,4].includes(i),status:i===4?'answered_and_marked':'answered'}))
+  const items=joinReviewItems(members,responses)
+  const stats=summarizeReview(items),attempt={score:6,correct_count:3,incorrect_count:9,unattempted_count:88,time_taken_seconds:226},test={marks_per_question:2,negative_marking:false,duration_minutes:120}
+  assert.deepEqual(stats.counts,{correct:2,incorrect:9,unattempted:88,bonus:1,not_scored:0})
+  assert.equal(stats.selected,11);assert.equal(stats.answerAccuracy,18);assert.equal(recordedAccuracy(attempt),25);assert.ok(matchesRecordedScore(stats,attempt,test))
+  assert.ok(matchesRecordedScore(stats,{...attempt,score:-3},{...test,negative_marking:true}))
+  assert.ok(!matchesRecordedScore(stats,{...attempt,score:20},test))
+  assert.equal(buildUnitPerformance(items,test).reduce((n,u)=>n+u.score,0),6)
+  assert.equal(timeBreakdown(attempt,test,11).average,21)
+  assert.equal(timeBreakdown(attempt,test,0).average,null)
+  assert.equal(resultOutcome({answer_status:'dropped',revised_at:'2027-01-01'},{is_correct:true,selected_option_id:'A'},'2026-01-01'),'correct')
+  assert.equal(resultOutcome({answer_status:'valid'},{is_correct:false,selected_option_id:'A'}),'incorrect')
+  assert.equal(resultOutcome({answer_status:'valid'},{is_correct:null,selected_option_id:'A'}),'not_scored')
+  assert.equal(filterReview(items,{...EMPTY_REVIEW_FILTERS,outcome:'marked'}).length,1)
+  assert.equal(filterReview(items,{...EMPTY_REVIEW_FILTERS,outcome:'bookmarked'},{[items[0].id]:true}).length,1)
+  assert.equal(filterReview(items,{...EMPTY_REVIEW_FILTERS,outcome:'bonus'}).length,1)
+  assert.equal(reviewNavigation(items,100,20).page,4)
+  assert.equal(reviewNavigation(items,101,20),null)
+})
+
+function practiceFixture(){
+ const db=mockDb(67),id='10000000-0000-0000-0000-000000000006',source='source-test'
+ db.tables.tests.push({id:source,status:'published',is_user_generated:false,total_questions:1300})
+ db.tables.test_attempts.push({id,user_id:user.id,test_id:source,status:'submitted',score:34})
+ db.tables.test_questions.push(...bank.slice(0,1300).map((q,i)=>({test_id:source,question_id:q.id,sequence_number:i+1})))
+ db.tables.attempt_responses.push(...bank.slice(0,1300).map((q,i)=>({attempt_id:id,question_id:q.id,selected_option_id:'B',is_correct:i!==0?false:true})))
+ const args={db,userId:user.id,attemptId:id,expectedCount:1299,entitlement:async()=>({allowed:true}),testKey:'practice_test'}
+ return {db,args}
+}
+test('incorrect practice loads all pages and writes exact incorrect membership without altering source',async()=>{
+ const {db,args}=practiceFixture()
+ const snapshot=JSON.stringify(db.tables.test_attempts.concat(db.tables.attempt_responses))
+ const result=await createIncorrectPractice(args)
+ assert.equal(result.total,1299)
+ const chosen=db.tables.test_questions.filter(r=>r.test_id===result.test_uuid)
+ assert.deepEqual(chosen.map(r=>r.question_id),bank.slice(1,1300).map(q=>q.id))
+ assert.equal(db.tables.tests.at(-1).created_by,user.id)
+ assert.equal(db.tables.tests.at(-1).is_user_generated,true)
+ assert.equal(db.tables.tests.at(-1).negative_marking,false)
+ assert.equal(JSON.stringify(db.tables.test_attempts.concat(db.tables.attempt_responses)),snapshot)
+ assert.equal((await loadReviewManifest(db,'source-test',1300)).length,1300)
+})
+test('incorrect practice fails closed on missing access, stale count, partial membership and incomplete history',async()=>{
+ const {db,args}=practiceFixture(),snapshot=JSON.stringify(db.tables)
+ await assert.rejects(createIncorrectPractice({...args,userId:'other'}),e=>e.status===404)
+ await assert.rejects(createIncorrectPractice({...args,entitlement:async(_,id)=>({allowed:id!=='custom'})}),e=>e.status===403)
+ await assert.rejects(createIncorrectPractice({...args,expectedCount:1300}),e=>e.status===409)
+ db.failure.test_questions=({operation})=>operation==='insert'&&db.tables.test_questions.length>1300
+ await assert.rejects(createIncorrectPractice(args))
+ assert.equal(JSON.stringify(db.tables),snapshot)
+ delete db.failure.test_questions
+ db.tables.attempt_responses.pop()
+ await assert.rejects(createIncorrectPractice(args))
+ assert.equal(db.tables.tests.length,1)
 })

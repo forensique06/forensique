@@ -73,6 +73,7 @@ with sync_playwright() as p:
  page.get_by_role('button',name='Submit test',exact=True).click()
  page.get_by_role('button',name='Confirm submission',exact=True).click()
  page.wait_for_url('**/results/**',timeout=30000)
+ page.get_by_role('tab',name='Question review').click()
  expect(page.get_by_role('button',name='Correct (1)',exact=True)).to_be_visible(timeout=30000)
  page.goto(BASE+'/dashboard')
  custom=page.get_by_role('region',name='My custom tests')
