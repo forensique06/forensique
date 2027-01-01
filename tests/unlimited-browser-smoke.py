@@ -55,7 +55,7 @@ with sync_playwright() as p:
  page.get_by_role('button',name='Confirm submission',exact=True).click()
  page.wait_for_url('**/results/**',timeout=30000)
  page.get_by_role('tab',name='Question review').click()
- expect(page.get_by_role('button',name='All (3275)',exact=True)).to_be_visible(timeout=60000)
+ expect(page.get_by_role('button',name='All (3,275)',exact=True)).to_be_visible(timeout=60000)
  expect(page.get_by_role('button',name='Correct (1)',exact=True)).to_be_visible()
  expect(page.get_by_role('button',name='Retry review page')).to_be_visible()
  expect(page.get_by_text('Score',exact=True)).to_be_visible()
