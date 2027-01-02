@@ -30,19 +30,26 @@ with sync_playwright() as p:
   (sample('UGC_NET_FS_2015_DEC','DEC',2015,'Paper-II & Paper-III Combined'),'December 2015 — Papers II & III'),
   (sample('UGC_NET_FS_2026_08_shift2','August',2026,'Paper II',shift=2),'August 2026 — Paper II (Shift 2)'),
  ]
- for data,title in cases:
-  response=page.request.post(BASE+'/api/admin/import',headers=headers,data=data)
+ def import_paper(raw,mode):
+  response=page.request.post(BASE+'/api/admin/import',headers=headers,data={'action':'validate','payload':raw,'mode':mode})
   assert response.ok,response.text()
-  result=response.json()
+  checked=response.json();assert checked['ok'],checked
+  response=page.request.post(BASE+'/api/admin/import',headers=headers,data={'action':'save','payload':raw,'mode':mode,'fingerprint':checked['fingerprint'],'approve_taxonomy':True,'filename':'title.json'})
+  assert response.ok,response.text()
+  response=page.request.post(BASE+'/api/admin/import',headers=headers,data={'action':'publish','job_id':response.json()['id'],'confirm':True})
+  assert response.ok,response.text()
+  return response.json()
+ def live_counts():return {k:v for k,v in fixture('check').items() if k!='admin_import_jobs'}
+ for data,title in cases:
+  result=import_paper(data,'new')
   assert result['test']['title']==title,result
   assert result['counts']['inserted']==1,result
   saved_id=result['test']['id']
-  after=fixture('check')
-  repeat=page.request.post(BASE+'/api/admin/import',headers=headers,data=data)
-  assert repeat.ok,repeat.text()
-  assert repeat.json()['test']['id']==saved_id and repeat.json()['test']['title']==title,repeat.text()
-  assert repeat.json()['counts']['updated']==1,repeat.text()
-  assert fixture('check')==after
+  after=live_counts()
+  repeat=import_paper(data,'update')
+  assert repeat['test']['id']==saved_id and repeat['test']['title']==title,repeat
+  assert repeat['counts']['unchanged']==1,repeat
+  assert live_counts()==after
  # Sign in and ensure the new naming works in the actual dashboard UI.
  page.goto(BASE+'/auth')
  page.locator('#email').fill('fixture@example.invalid')

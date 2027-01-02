@@ -8,6 +8,7 @@ import { useQuestionPage } from '@/lib/tests/use-question-page'
 import { createResponseSaver } from '@/lib/tests/response-saver.mjs'
 import { paperRangeLabel } from '@/lib/tests/paper-range.mjs'
 import { PALETTE_SIZE, STATUS_INFO, statusInfo, formatTimer, formatQuestionType, getAttemptStats, findNextQuestion, parseJump, createAttemptStorage } from '@/lib/tests/attempt-experience.mjs'
+import { TestPassage, TestQuestionContent } from '@/components/test-question-content'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent } from '@/components/ui/card'
 import { Badge } from '@/components/ui/badge'
@@ -337,10 +338,7 @@ export default function AttemptPage() {
             {pageContent.error ? <><Alert variant="destructive"><AlertDescription>{pageContent.error}. Your saved answers are retained.</AlertDescription></Alert><Button onClick={pageContent.retry}>Retry question</Button></> : <div className="flex items-center gap-2 text-muted-foreground"><Loader2 className="h-4 w-4 animate-spin"/>Loading question {current + 1}…</div>}
             <div className="flex gap-2"><Button variant="outline" disabled={current===0 || locked} onClick={()=>goTo(current-1)}>Previous</Button><Button variant="outline" disabled={current===questions.length-1 || locked} onClick={()=>goTo(current+1)}>Next</Button></div>
           </CardContent></Card> : <>
-            {q.passage && <Card><CardContent className="pt-4 bg-slate-50 dark:bg-slate-900/40">
-              <div className="text-xs uppercase text-muted-foreground mb-1">{q.passage.passage_label || 'Passage'}</div>
-              <div className="text-sm whitespace-pre-line break-words leading-relaxed">{q.passage.passage_text}</div>
-            </CardContent></Card>}
+            <TestPassage passage={q.passage}/>
             <Card><CardContent className="p-4 sm:p-6 space-y-4">
               <div className="flex flex-wrap items-center gap-2">
                 <div className="text-sm font-semibold">Question {current + 1} of {questions.length}</div>
@@ -348,13 +346,7 @@ export default function AttemptPage() {
                 {typeLabel && <Badge variant="outline" className="text-xs">{typeLabel}</Badge>}
                 {q.is_negative_framing && <Badge variant="destructive" className="gap-1"><AlertTriangle className="h-3 w-3"/>Negative framing</Badge>}
               </div>
-              <div className="text-base sm:text-[17px] leading-relaxed whitespace-pre-wrap break-words">{q.question_text}</div>
-              {q.statements.length > 0 && <ul className="space-y-2 rounded-md bg-muted/40 border-l-2 border-primary/30 p-3 text-sm sm:text-base leading-relaxed">
-                {q.statements.map(s=><li key={s.id} className="whitespace-pre-wrap break-words"><span className="font-semibold mr-2">{s.label}.</span>{s.text}</li>)}
-              </ul>}
-              {q.match_items.length > 0 && <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 rounded-md bg-muted/40 p-3 text-sm sm:text-base leading-relaxed">
-                {['left','right'].map((side,i)=><div key={side} className="min-w-0 space-y-2"><div className="text-xs font-semibold text-muted-foreground uppercase">List-{i===0?'I':'II'}</div>{q.match_items.filter(m=>m.side===side).map(m=><div key={m.id} className="whitespace-pre-wrap break-words"><span className="font-semibold">{m.label}.</span> {m.text}</div>)}</div>)}
-              </div>}
+              <TestQuestionContent question={q}/>
               <div className="space-y-2 pt-2" aria-label="Answer options" role="group">
                 {q.options.map(opt=>{
                   const selected = r.selected_option_id===opt.option_id

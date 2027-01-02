@@ -1,0 +1,40 @@
+{
+  "test_id": "SYNTHETIC_TEMPLATE_2027_01",
+  "test_type": "previous_year",
+  "exam_name": "UGC NET",
+  "subject": "Forensic Science",
+  "paper": "Paper II",
+  "session": "January",
+  "year": 2027,
+  "total_questions": 1,
+  "duration_minutes": 120,
+  "marks_per_question": 2,
+  "negative_marking": false,
+  "passages": [],
+  "questions": [
+    {
+      "question_code": "SYNTHETIC_TEMPLATE_2027_01_Q1",
+      "question_number": 1,
+      "question_text": "Synthetic template: which number equals two plus two?",
+      "content_format": "plain",
+      "options": [
+        {"option_id": "1", "option_text": "Three"},
+        {"option_id": "2", "option_text": "Four"},
+        {"option_id": "3", "option_text": "Five"},
+        {"option_id": "4", "option_text": "Six"}
+      ],
+      "correct_option_label": "2",
+      "answer_status": "valid",
+      "explanation": "This is synthetic example content. Replace it with the source paper.",
+      "unit": "Unit 1",
+      "topic": null,
+      "subtopic": null,
+      "difficulty": "easy",
+      "statements": [],
+      "match_left": [],
+      "match_right": [],
+      "passage_id": null,
+      "is_negative_framing": false
+    }
+  ]
+}

@@ -1,4 +1,4 @@
-import base64,json,time,uuid,threading,hashlib
+import base64,json,time,uuid,threading,hashlib,os,urllib.request,urllib.error
 from http.server import ThreadingHTTPServer,BaseHTTPRequestHandler
 from urllib.parse import urlparse,parse_qs
 U='10000000-0000-0000-0000-000000000001'
@@ -19,8 +19,35 @@ P=[
  {'id':'fixture-combined','name':'Combined','price_paise':24900,'duration_days':30,'features':{'tests':True,'notes':True},'billing_type':'recurring','sort_order':4,'is_active':True,'is_purchasable':False},
 ]
 DB['plans']=P
+DB['admin_import_jobs']=[]
 lock=threading.RLock()
 failures={}
+# Admin browser tests delegate normalized import RPCs to the real local SQL
+# migration, and mirror committed synthetic content into the REST fixture.
+BRIDGE=os.environ.get('ADMIN_IMPORT_SQL_BRIDGE')
+def bridge(path,payload=None):
+ req=urllib.request.Request(BRIDGE+path,data=json.dumps(payload).encode() if payload is not None else None,headers={'Content-Type':'application/json'})
+ try:
+  with urllib.request.urlopen(req,timeout=45) as r:return r.status,json.load(r)
+ except urllib.error.HTTPError as e:return e.code,json.load(e)
+def sync_import_rows():
+ status,state=bridge('/state')
+ if status!=200:raise Exception('fixture SQL state unavailable')
+ imported_tests={t['id'] for t in state['tests']}
+ imported_questions={q['id'] for q in state['questions']}
+ for table,values in state.items():
+  if table=='admin_import_jobs':
+   DB[table]=values;continue
+  if table=='test_questions':
+   DB[table]=[r for r in DB[table] if r['test_id'] not in imported_tests]+values;continue
+  if table in ('question_options','question_statements','question_match_items','answers'):
+   DB[table]=[r for r in DB[table] if r['question_id'] not in imported_questions]+values;continue
+  if table=='units':
+   existing_ids={r['id'] for r in DB[table]};used={r.get('unit_id') for r in state['questions']}
+   values=[r for r in values if r['id'] in existing_ids or r['id'] in used]
+  ids={r['id'] for r in values}
+  DB[table][:]=[r for r in DB[table] if r['id'] not in ids]+values
+  if table=='questions':QMAP.update({r['id']:r for r in values})
 def match(r,args):
  for k,vs in args.items():
   if k in ('select','order','offset','limit','on_conflict'):continue
@@ -62,6 +89,11 @@ class Handler(BaseHTTPRequestHandler):
    if p.path=='/auth/v1/token':return self.send(data={'access_token':TOKEN,'token_type':'bearer','expires_in':7200,'refresh_token':'fixture-refresh','user':USER})
    if p.path=='/auth/v1/user':return self.send(data=USER)
    if p.path=='/auth/v1/logout':return self.send(204)
+   if p.path.startswith('/rest/v1/rpc/admin_import_') and BRIDGE:
+    with lock:
+     status,data=bridge('/rpc/'+p.path.split('/')[-1],payload)
+     if status==200 and p.path!='/rest/v1/rpc/admin_import_inspect':sync_import_rows()
+     return self.send(status,data)
    if p.path=='/rest/v1/rpc/finalize_attempt':
     with lock:
      a=next(a for a in DB['test_attempts'] if a['id']==payload['p_attempt_id'])
@@ -259,6 +291,11 @@ class Handler(BaseHTTPRequestHandler):
       return self.send(201,added[0] if 'vnd.pgrst.object' in self.headers.get('Accept','') else added)
      return self.send(201)
     if method=='PATCH':
+     if table=='admin_import_jobs' and BRIDGE and payload.get('status')=='discarded':
+      if not matched:return self.send(data=None)
+      status,data=bridge('/discard',{'id':matched[0]['id'],'actor_id':matched[0]['actor_id']})
+      if status==200:sync_import_rows()
+      return self.send(status,data)
      if table=='attempt_responses' and failures.get('save'):
       return self.send(503,{'message':'fixture save connection failure'})
      for r in matched:r.update(payload)
